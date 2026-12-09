@@ -29,6 +29,10 @@
 ]]--
 
 local BASE = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/zosamurai/scripts"
+-- raw.githubusercontent caches a branch for a few minutes after a push. When a
+-- download fails or comes back short, try the same files at a fixed commit so a
+-- fresh push never breaks the loadstring.
+local FALLBACK = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/0d22d3c2f40d13e21f363eff27298b47e248b305/zosamurai/scripts"
 local RETRIES = 2
 
 local FILES = {
@@ -87,6 +91,11 @@ end
 local function runOne(entry)
 	local url = BASE .. "/" .. entry.file
 	local body, why = download(url)
+	if body == nil and FALLBACK ~= nil then
+		say(entry.name .. ": main branch failed (" .. tostring(why) .. "), trying the fixed commit")
+		url = FALLBACK .. "/" .. entry.file
+		body, why = download(url)
+	end
 	if body == nil then
 		say(entry.name .. ": download failed (" .. tostring(why) .. ")")
 		say("  url " .. url)
