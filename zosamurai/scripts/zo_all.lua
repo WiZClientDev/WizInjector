@@ -3,7 +3,7 @@
 	---------------------------------------------------------------------------
 	Copy this file to your executor, or load it from its raw link:
 
-		loadstring(game:HttpGet("https://raw.githubusercontent.com/WiZClientDev/WizInjector/master/zosamurai/scripts/zo_all.lua"))()
+		loadstring(game:HttpGet("https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/zosamurai/scripts/zo_all.lua"))()
 
 	It pulls the two scripts we keep for Zo Samurai from the same repo and runs
 	them in order:
@@ -28,7 +28,7 @@
 	file failed and why.
 ]]--
 
-local BASE = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/master/zosamurai/scripts"
+local BASE = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/zosamurai/scripts"
 local RETRIES = 2
 
 local FILES = {
