@@ -87,6 +87,28 @@
 	marker per body and lets it win over appearance in TEAM SPLIT: the 14:05 run
 	showed four bodies carrying friendly_marker while every other signal was dead.
 
+	v4.0 answers the three questions v3.x left open, and answers them with a test
+	instead of a guess. One run is enough to set the hub:
+	  CLICK TEST    fires the equipped tool once per method (mouse1click,
+	                mouse1press, VirtualInputManager, VirtualUser,
+	                Tool:Activate) and keeps the one that made Tool.Activated,
+	                an ammo value move, or a shot remote fire.
+	                _G.FRONTLINES_DUMP_CLICK_TEST = false turns it off.
+	  GUN ANATOMY   every tool value, plus the game's own Activated/Equipped
+	                handlers with their upvalue strings: the shoot remote is
+	                usually a string upvalue of the tool handler.
+	  TEAM SCORE    every child name, attribute and tag per body, scored against
+	                the game's own friendly_marker/enemy_gui labels, so a team
+	                rule is proven with numbers, not guessed.
+	  SOURCE HUNT   the client's decompiled code, searched for FireServer call
+	                sites, team tests, damage and spread code, printed as
+	                script:line. This is the payload the server accepted.
+	  AIM GEOMETRY  the part to aim at per body, and whether the ray from the
+	                camera reaches it or hits a wall first.
+	  FINAL VERDICT one block at the top: what fires, what the rule is, where to
+	                aim, and what to do next in the hub.
+	_G.FRONTLINES_DUMP_DEEPER = false turns the whole v4.0 block off.
+
 	Deep scan: the report also saves the client's own scripts (decompiled when the
 	executor can), every config value and attribute, the weapon-shaped tables and
 	constant strings found in getgc, the instances the tree cannot see, and the
@@ -118,7 +140,7 @@ local Lighting = game:GetService("Lighting")
 local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 local Camera = workspace.CurrentCamera
-local BUILD = "frontlines v3.7 (real executor probe, marker teams, actor teams, silent aim)"
+local BUILD = "frontlines v4.0 (click test, tool/remote anatomy, scored team signals, source hunt)"
 
 local function service(name)
 	local ok, value = pcall(function() return game:GetService(name) end)
@@ -4894,6 +4916,1146 @@ function REPORT.sealLiveLog()
 	return writeFile(LIVE_PATH, table.concat(liveLines, "\n") .. "\n")
 end
 
+--===========================================================================
+-- DEEPER  (v4.0)  - the one-run answer set
+--
+-- Three questions kept the hub from working: which method really fires the
+-- gun, which signal says "friendly", and where the shot is sent. This block
+-- answers all three in one run and ends with a verdict to copy into the hub.
+--
+-- It does four things the older dumper did not:
+--   1. CLICK TEST - it fires the equipped tool once per method (mouse1click,
+--      mouse1press, VirtualInputManager, VirtualUser, Tool:Activate) and keeps
+--      the one that produced Tool.Activated, an ammo change or a remote call.
+--      _G.FRONTLINES_DUMP_CLICK_TEST = false turns it off (it shoots).
+--   2. TOOL / REMOTE ANATOMY - every tool value, and every client handler with
+--      its upvalue strings, which is where a game's own shoot remote shows up.
+--   3. TEAM SIGNALS - every marker, tag and attribute per body, scored against
+--      the game's own friendly_marker/enemy_gui labels, so a rule is proven
+--      instead of guessed.
+--   4. SOURCE HUNT - the client's own decompiled code, searched for FireServer
+--      call sites, team tests and damage code, printed as script:line.
+-- _G.FRONTLINES_DUMP_DEEPER = false turns the whole block off.
+--===========================================================================
+REPORT.DEEPER = (function()
+	local MARKER_WORDS = {
+		"friendly", "enemy", "ally", "hostile", "team", "squad", "marker",
+		"indicator", "billboard", "highlight", "health", "hp", "level", "plate",
+	}
+	local AMMO_WORDS = {
+		"ammo", "clip", "magazine", "mag", "reserve", "bullet", "shell", "round", "reload",
+	}
+	local SHOT_WORDS = {
+		"shoot", "fire", "shot", "bullet", "hit", "damage", "attack", "weapon", "gun",
+	}
+
+	local state = {
+		clickRan = false, clickDone = false, clickAt = nil, clickNote = nil,
+		clickRows = {}, clickWorked = nil,
+		tools = {}, toolsAt = nil,
+		rows = {}, models = {}, rules = {}, markerNames = {}, teamsAt = nil,
+		remoteRows = {}, remotesAt = nil,
+		source = nil, sourceStats = nil, sourceAt = nil,
+		aim = nil, collected = false, collectedAt = nil, ms = 0,
+	}
+
+	local function field(object, name)
+		if object == nil then return nil end
+		local ok, value = pcall(function() return object[name] end)
+		if ok then return value end
+		return nil
+	end
+
+	local function low(value)
+		return string.lower(tostring(value or ""))
+	end
+
+	local function hasWord(text, words)
+		local lower = low(text)
+		for index = 1, #words do
+			if string.find(lower, words[index], 1, true) then return words[index] end
+		end
+		return nil
+	end
+
+	local function kids(object)
+		if object == nil then return {} end
+		local ok, list = pcall(function() return object:GetChildren() end)
+		if ok and type(list) == "table" then return list end
+		return {}
+	end
+
+	local function countOf(map)
+		local total = 0
+		for _ in pairs(map or {}) do total = total + 1 end
+		return total
+	end
+
+	local function attrsLine(object, limit)
+		local ok, attrs = pcall(function() return object:GetAttributes() end)
+		if not ok or type(attrs) ~= "table" then return nil end
+		local names = {}
+		for key, value in pairs(attrs) do
+			if #names >= (limit or 10) then break end
+			names[#names + 1] = tostring(key) .. "=" .. tostring(value)
+		end
+		if #names == 0 then return nil end
+		table.sort(names)
+		return table.concat(names, ",")
+	end
+
+	local function tagsOf(object)
+		local out = {}
+		local ok, tags = pcall(function() return CollectionService:GetTags(object) end)
+		if ok and type(tags) == "table" then
+			for index = 1, math.min(#tags, 8) do out[#out + 1] = tostring(tags[index]) end
+		end
+		return out
+	end
+
+	-- One handler, described by what it closes over. A client script that sends a
+	-- shot keeps the remote in an upvalue, so the remote's name is printed here
+	-- even when the metatable hooks are off.
+	local function handlerInfo(fn)
+		local info = { name = "?", source = "?", ups = {} }
+		if type(fn) ~= "function" then
+			info.source = "(not a lua function)"
+			return info
+		end
+		if type(debug) == "table" and type(debug.info) == "function" then
+			local okName, name = pcall(debug.info, fn, "n")
+			if okName and name then info.name = tostring(name) end
+			local okSource, source = pcall(debug.info, fn, "s")
+			if okSource and source then info.source = tostring(source) end
+		end
+		if type(debug) == "table" and type(debug.getupvalue) == "function" then
+			for slot = 1, 10 do
+				local ok, name, value = pcall(debug.getupvalue, fn, slot)
+				if not ok or name == nil then break end
+				local text = tostring(name) .. ":" .. typeName(value)
+				if type(value) == "string" then
+					text = text .. "=" .. string.format("%q", value):sub(1, 70)
+				elseif typeName(value) == "Instance" then
+					text = text .. "=" .. tostring(field(value, "Name"))
+				elseif type(value) == "number" or type(value) == "boolean" then
+					text = text .. "=" .. tostring(value)
+				end
+				info.ups[#info.ups + 1] = text
+				if #info.ups >= 8 then break end
+			end
+		end
+		return info
+	end
+
+	local function signalInfo(signal, maxHandlers)
+		local out = { count = nil, handlers = {} }
+		if not signal or type(getconnections) ~= "function" then return out end
+		local ok, connections = pcall(getconnections, signal)
+		if not ok or type(connections) ~= "table" then return out end
+		out.count = #connections
+		for index = 1, math.min(#connections, maxHandlers or 4) do
+			local connection = connections[index]
+			local fn = field(connection, "Function")
+			if type(fn) ~= "function" then fn = field(connection, "func") end
+			out.handlers[#out.handlers + 1] = handlerInfo(fn)
+		end
+		return out
+	end
+
+	-- ------------------------------------------------------------------ tools
+
+	local function toolList()
+		local out, seen = {}, {}
+		local function add(container)
+			if not container then return end
+			for _, child in ipairs(kids(container)) do
+				if field(child, "ClassName") == "Tool" and not seen[child] then
+					seen[child] = true
+					out[#out + 1] = child
+				end
+			end
+		end
+		local character = LocalPlayer and field(LocalPlayer, "Character")
+		if character then
+			add(character)
+			-- Some games nest the weapon one folder down ("Loadout", "Holster").
+			for _, child in ipairs(kids(character)) do
+				if field(child, "ClassName") ~= "Tool" then add(child) end
+			end
+		end
+		if LocalPlayer then add(LocalPlayer:FindFirstChild("Backpack")) end
+		add(service("StarterPack"))
+		return out
+	end
+
+	local function equippedTool()
+		local character = LocalPlayer and field(LocalPlayer, "Character")
+		if not character then return nil end
+		for _, child in ipairs(kids(character)) do
+			if field(child, "ClassName") == "Tool" then return child end
+		end
+		return nil
+	end
+
+	-- Any number or string whose name reads like ammo. A shot that the client
+	-- cannot see as a Tool.Activated still shows up as one of these moving.
+	local function ammoSnapshot()
+		local tool = equippedTool()
+		if not tool then return "no tool" end
+		local parts, stack, guard = {}, { tool }, 0
+		while #stack > 0 and guard < 160 do
+			local node = table.remove(stack)
+			guard = guard + 1
+			for _, child in ipairs(kids(node)) do stack[#stack + 1] = child end
+			local class = field(node, "ClassName")
+			local name = tostring(field(node, "Name") or "?")
+			if class == "StringValue" or class == "NumberValue" or class == "IntValue" then
+				if hasWord(name, AMMO_WORDS) then
+					parts[#parts + 1] = name .. "=" .. tostring(field(node, "Value"))
+				end
+			end
+			local okAttr, attrs = pcall(function() return node:GetAttributes() end)
+			if okAttr and type(attrs) == "table" then
+				for key, value in pairs(attrs) do
+					if hasWord(key, AMMO_WORDS) then
+						parts[#parts + 1] = tostring(key) .. "=" .. tostring(value)
+					end
+				end
+			end
+		end
+		if #parts == 0 then return "no ammo value" end
+		table.sort(parts)
+		return table.concat(parts, ",")
+	end
+
+	local function measure()
+		return {
+			act = toolActivations or 0, click = clickTotal or 0,
+			call = callTotal or 0, fire = fireServerCalls or 0,
+			ammo = ammoSnapshot(),
+		}
+	end
+
+	local function tryMethod(label, fn)
+		local before = measure()
+		local ok, err = pcall(fn)
+		-- A gun that fires at all answers inside a frame or two. The wait also
+		-- keeps the methods apart, so one shot cannot be credited to two.
+		task.wait(0.9)
+		local after = measure()
+		local row = {
+			label = label, ok = ok, err = (not ok) and tostring(err) or nil,
+			act = (after.act or 0) - (before.act or 0),
+			call = (after.call or 0) - (before.call or 0),
+			fire = (after.fire or 0) - (before.fire or 0),
+			ammo = after.ammo ~= before.ammo and (tostring(before.ammo) .. " -> " .. tostring(after.ammo)) or nil,
+			beforeAmmo = before.ammo,
+		}
+		-- Tool.Activated is the game's own "the weapon was used" signal, and an
+		-- ammo change is the client showing the shot. A bare outgoing call is
+		-- only a hint: keepalives move it too.
+		row.worked = (row.act > 0) or (row.ammo ~= nil)
+		row.hint = (not row.worked) and (row.call > 0 or row.fire > 0) or false
+		state.clickRows[#state.clickRows + 1] = row
+		if row.worked and not state.clickWorked then state.clickWorked = label end
+		live(string.format("CLICK TEST %s -> %s (act=%d calls=%d ammo=%s)",
+			label, row.worked and "FIRED" or "no shot", row.act, row.call, tostring(row.ammo)))
+		return row.worked
+	end
+
+	local function apiClickTest()
+		if state.clickDone or state.clickRan then return end
+		if _G.FRONTLINES_DUMP_CLICK_TEST == false then
+			state.clickNote = "off (_G.FRONTLINES_DUMP_CLICK_TEST = false)"
+			state.clickDone = true
+			return
+		end
+		if not localAlive() then return end
+		local tool = equippedTool()
+		if not tool then
+			state.clickNote = "waiting for a Tool in the character (hold the gun)"
+			return
+		end
+		state.clickRan = true
+		state.clickAt = nowElapsed()
+		state.clickTool = tostring(field(tool, "Name") or "?")
+		local camera = workspace.CurrentCamera
+		local viewport = camera and field(camera, "ViewportSize")
+		local x = viewport and math.floor((viewport.X or 800) / 2) or 400
+		local y = viewport and math.floor((viewport.Y or 600) / 2) or 300
+		local methods = {}
+		-- Order is deliberate: the cheapest executor-native click first, the
+		-- game's own Tool API last. The first method that fires wins and the
+		-- test stops, so the player only loses a few rounds of ammo.
+		if type(mouse1click) == "function" then
+			methods[#methods + 1] = { "mouse1click", function() mouse1click() end }
+		end
+		if type(mouse1press) == "function" and type(mouse1release) == "function" then
+			methods[#methods + 1] = { "mouse1press+mouse1release", function()
+				mouse1press()
+				task.wait(0.08)
+				mouse1release()
+			end }
+		end
+		local vim = service("VirtualInputManager")
+		if vim and type(field(vim, "SendMouseButtonEvent")) == "function" then
+			methods[#methods + 1] = { "VirtualInputManager SendMouseButtonEvent", function()
+				vim:SendMouseButtonEvent(x, y, 0, true, game, 1)
+				task.wait(0.08)
+				vim:SendMouseButtonEvent(x, y, 0, false, game, 1)
+			end }
+		end
+		local virtualUser = service("VirtualUser")
+		if virtualUser and type(Vector2) == "table" and type(Vector2.new) == "function" then
+			methods[#methods + 1] = { "VirtualUser Button1Down+Button1Up", function()
+				virtualUser:Button1Down(Vector2.new(x, y))
+				task.wait(0.08)
+				virtualUser:Button1Up(Vector2.new(x, y))
+			end }
+		end
+		methods[#methods + 1] = { "Tool:Activate()", function()
+			pcall(function() tool:Activate() end)
+		end }
+		live("CLICK TEST start: it fires the gun on purpose, once per method")
+		for _, method in ipairs(methods) do
+			if not localAlive() then
+				state.clickNote = "the character died during the test"
+				break
+			end
+			if tryMethod(method[1], method[2]) then break end
+		end
+		state.clickDone = true
+		if not state.clickWorked and not state.clickNote then
+			state.clickNote = "no method fired the tool (see CLICK TEST for the counters of each)"
+		end
+	end
+
+	local function apiCollectTools()
+		local rows = {}
+		for index, tool in ipairs(toolList()) do
+			if index > 12 then break end
+			local record = {
+				name = tostring(field(tool, "Name") or "?"),
+				path = fullName(tool),
+				enabled = field(tool, "Enabled"),
+				handle = field(tool, "RequiresHandle"),
+				canBeDropped = field(tool, "CanBeDropped"),
+				attrs = attrsLine(tool, 12),
+				tags = tagsOf(tool),
+				values = {}, children = {},
+			}
+			record.act = signalInfo(field(tool, "Activated"), 4)
+			record.equip = signalInfo(field(tool, "Equipped"), 3)
+			record.deact = signalInfo(field(tool, "Deactivated"), 2)
+			for _, child in ipairs(kids(tool)) do
+				local class = tostring(field(child, "ClassName") or "?")
+				record.children[#record.children + 1] = tostring(field(child, "Name") or "?") .. "(" .. class .. ")"
+				if class == "StringValue" or class == "NumberValue" or class == "IntValue" or class == "BoolValue" then
+					record.values[#record.values + 1] = string.format("%s=%s",
+						tostring(field(child, "Name")), tostring(field(child, "Value")))
+				end
+			end
+			-- A second level, because ammo often sits under a Frame or a Folder.
+			for _, child in ipairs(kids(tool)) do
+				for _, grand in ipairs(kids(child)) do
+					local class = tostring(field(grand, "ClassName") or "?")
+					if class == "StringValue" or class == "NumberValue" or class == "IntValue" or class == "BoolValue" then
+						if #record.values < 18 then
+							record.values[#record.values + 1] = string.format("%s/%s=%s",
+								tostring(field(child, "Name")), tostring(field(grand, "Name")),
+								tostring(field(grand, "Value")))
+						end
+					end
+				end
+			end
+			rows[#rows + 1] = record
+		end
+		state.tools = rows
+		state.toolsAt = nowElapsed()
+	end
+
+	-- ------------------------------------------------------------------ teams
+
+	-- Every descendant whose name reads like a team marker, with the state that
+	-- decides whether it is actually shown.
+	local function markerScan(model)
+		local hits = {}
+		local stack = { { model, 0 } }
+		local guard = 0
+		while #stack > 0 and guard < 500 do
+			local frame = table.remove(stack)
+			local node, depth = frame[1], frame[2]
+			guard = guard + 1
+			local name = tostring(field(node, "Name") or "")
+			local class = tostring(field(node, "ClassName") or "?")
+			local word = hasWord(name, MARKER_WORDS)
+			if word then
+				local entry = class .. " " .. name
+				local enabled = field(node, "Enabled")
+				if enabled ~= nil then entry = entry .. " enabled=" .. tostring(enabled) end
+				local visible = field(node, "Visible")
+				if visible ~= nil then entry = entry .. " visible=" .. tostring(visible) end
+				local transparency = field(node, "Transparency")
+				if type(transparency) == "number" then
+					entry = entry .. string.format(" transparency=%.2f", transparency)
+				end
+				hits[#hits + 1] = entry
+				state.markerNames[name] = (state.markerNames[name] or 0) + 1
+			end
+			if depth < 3 then
+				for _, child in ipairs(kids(node)) do stack[#stack + 1] = { child, depth + 1 } end
+			end
+		end
+		return hits
+	end
+
+	local function sideOfMarkers(markers)
+		local friendly, enemy = false, false
+		for _, text in ipairs(markers) do
+			local lower = string.lower(text)
+			if string.find(lower, "friendly", 1, true) or string.find(lower, "ally", 1, true) then friendly = true end
+			if string.find(lower, "enemy", 1, true) or string.find(lower, "hostile", 1, true) then enemy = true end
+		end
+		if friendly and not enemy then return "friendly" end
+		if enemy and not friendly then return "enemy" end
+		return nil
+	end
+
+	local function bodyModels()
+		local models = {}
+		local ok, children = pcall(function() return workspace:GetChildren() end)
+		if not ok or type(children) ~= "table" then return models end
+		for _, model in ipairs(children) do
+			local class, name = field(model, "ClassName"), tostring(field(model, "Name") or "")
+			if class == "Model" and string.find(string.lower(name), "soldier", 1, true) then
+				models[#models + 1] = model
+			end
+		end
+		return models
+	end
+
+	local function cameraPosition()
+		local camera = workspace.CurrentCamera
+		if not camera then return nil end
+		local ok, cframe = pcall(function() return camera.CFrame end)
+		if ok and cframe then return field(cframe, "Position") end
+		return nil
+	end
+
+	local function apiCollectTeams()
+		local origin = cameraPosition()
+		local rows = {}
+		local localModel = LocalPlayer and field(LocalPlayer, "Character")
+		local localMarkers = localModel and markerScan(localModel) or {}
+		local localAttrs = localModel and attrsLine(localModel, 12) or nil
+		local localTags = localModel and tagsOf(localModel) or {}
+		local localParts = 0
+		if localModel then
+			for _, child in ipairs(kids(localModel)) do
+				local partClass = field(child, "ClassName")
+				if partClass == "Part" or partClass == "MeshPart" then localParts = localParts + 1 end
+			end
+		end
+		local playerTeam = LocalPlayer and field(LocalPlayer, "Team") or nil
+		state.mine = {
+			name = LocalPlayer and tostring(LocalPlayer.Name) or "?",
+			team = playerTeam and tostring(field(playerTeam, "Name")) or "none",
+			playerAttrs = LocalPlayer and attrsLine(LocalPlayer, 12) or nil,
+			playerTags = LocalPlayer and tagsOf(LocalPlayer) or {},
+			charAttrs = localAttrs, charTags = localTags,
+			markers = localMarkers, parts = localParts,
+			uni = localModel and fullName(localModel) or "none",
+		}
+		local models = bodyModels()
+		state.models = models
+		for index, model in ipairs(models) do
+			if index > 24 then break end
+			local row = {
+				name = tostring(field(model, "Name") or "?"),
+				path = fullName(model),
+				markers = markerScan(model),
+				attrs = attrsLine(model, 12),
+				tags = tagsOf(model),
+				features = {}, parts = 0,
+			}
+			row.side = sideOfMarkers(row.markers)
+			-- A soldier model is not a player character in this game, but when the
+			-- game does map one, the name is the difference between "a body" and
+			-- "that player".
+			local okOwner, owner = pcall(function() return Players:GetPlayerFromCharacter(model) end)
+			if okOwner and owner then row.owner = tostring(owner.Name) end
+			for _, child in ipairs(kids(model)) do
+				local partClass = tostring(field(child, "ClassName") or "?")
+				local childName = tostring(field(child, "Name") or "?")
+				row.features[#row.features + 1] = "child:" .. childName
+				if partClass == "Part" or partClass == "MeshPart" then row.parts = row.parts + 1 end
+				if partClass == "Humanoid" then
+					row.health = field(child, "Health")
+					row.maxHealth = field(child, "MaxHealth")
+				end
+				if partClass == "Part" or partClass == "MeshPart" then
+					local okPosition, position = pcall(function() return child.Position end)
+					if okPosition and position and origin then
+						-- A mock or a stub part can carry a plain table, so the
+						-- subtraction stays inside a pcall.
+						local okDistance, distance = pcall(function() return (position - origin).Magnitude end)
+						if okDistance and type(distance) == "number" then
+							if not row.dist or distance < row.dist then row.dist = distance end
+						end
+					end
+				end
+			end
+			local okAttr, attrs = pcall(function() return model:GetAttributes() end)
+			if okAttr and type(attrs) == "table" then
+				for key, value in pairs(attrs) do
+					row.features[#row.features + 1] = "attr:" .. tostring(key) .. "=" .. tostring(value)
+				end
+			end
+			for _, tag in ipairs(row.tags) do
+				row.features[#row.features + 1] = "tag:" .. tag
+			end
+			rows[#rows + 1] = row
+		end
+		state.rows = rows
+		state.teamsAt = nowElapsed()
+
+		-- Score every feature against the game's own marker labels. A feature
+		-- that is 100% one side on two or more bodies is a real rule; anything
+		-- less is a coincidence and is printed with its number, not hidden.
+		local buckets, ranked = {}, {}
+		local labelled = 0
+		for _, row in ipairs(rows) do
+			if row.side then
+				labelled = labelled + 1
+				for _, feature in ipairs(row.features) do
+					local bucket = buckets[feature]
+					if not bucket then
+						bucket = { friendly = 0, enemy = 0 }
+						buckets[feature] = bucket
+					end
+					bucket[row.side] = bucket[row.side] + 1
+				end
+			end
+		end
+		for feature, bucket in pairs(buckets) do
+			local total = bucket.friendly + bucket.enemy
+			if total > 0 then
+				local side = bucket.friendly >= bucket.enemy and "friendly" or "enemy"
+				local hit = math.max(bucket.friendly, bucket.enemy)
+				ranked[#ranked + 1] = {
+					feature = feature, side = side, hit = hit, total = total,
+					purity = hit / total,
+				}
+			end
+		end
+		table.sort(ranked, function(a, b)
+			if a.purity ~= b.purity then return a.purity > b.purity end
+			if a.total ~= b.total then return a.total > b.total end
+			return a.feature < b.feature
+		end)
+		state.rules = ranked
+		state.labelled = labelled
+	end
+
+	-- --------------------------------------------------------------- remotes
+
+	local function apiCollectRemotes()
+		local rows = {}
+		for index, entry in ipairs(remoteList or {}) do
+			if index > 90 then break end
+			if (entry.listeners or 0) > 0 and entry.instance then
+				local property = entry.class == "BindableEvent" and "Event" or "OnClientEvent"
+				local okSignal, signal = pcall(function() return entry.instance[property] end)
+				if okSignal and signal then
+					local info = signalInfo(signal, 3)
+					rows[#rows + 1] = {
+						name = tostring(field(entry.instance, "Name") or "?"),
+						path = entry.path, class = entry.class,
+						listeners = entry.listeners, handlers = info.handlers,
+					}
+				end
+			end
+		end
+		state.remoteRows = rows
+		state.remotesAt = nowElapsed()
+	end
+
+	-- ------------------------------------------------------------------- aim
+
+	local function partsOf(model)
+		local parts = {}
+		for _, child in ipairs(kids(model)) do
+			local class = tostring(field(child, "ClassName") or "?")
+			if class == "Part" or class == "MeshPart" then
+				parts[#parts + 1] = {
+					instance = child,
+					name = tostring(field(child, "Name") or "?"),
+					position = field(child, "Position"),
+					size = field(child, "Size"),
+				}
+			end
+		end
+		return parts
+	end
+
+	-- The head is the part every aim needs: it is the smallest box that still
+	-- gets a hit. Without a part called head, the highest part is the next best
+	-- guess, and the report says which one it picked.
+	local function bestAimPart(parts)
+		for _, part in ipairs(parts) do
+			if string.find(string.lower(part.name), "head", 1, true) then return part, "name contains head" end
+		end
+		local best = nil
+		for _, part in ipairs(parts) do
+			if part.position and (not best or part.position.Y > best.position.Y) then best = part end
+		end
+		if best then return best, "highest part" end
+		return nil, "no part"
+	end
+
+	local function apiCollectAim()
+		local origin = cameraPosition()
+		local rows = {}
+		local ignore = {}
+		local character = LocalPlayer and field(LocalPlayer, "Character")
+		if character then ignore[#ignore + 1] = character end
+		if visuals.folder then ignore[#ignore + 1] = visuals.folder end
+		for index, model in ipairs(state.models or {}) do
+			if index > 10 then break end
+			local parts = partsOf(model)
+			local part, why = bestAimPart(parts)
+			if part then
+				local row = {
+					name = tostring(field(model, "Name") or "?"),
+					part = part.name, why = why, parts = #parts,
+					size = part.size,
+					dist = nil,
+				}
+				if origin and part.position then
+					local okDistance, distance = pcall(function() return (part.position - origin).Magnitude end)
+					if okDistance and type(distance) == "number" then row.dist = distance end
+					local okDirection, direction = pcall(function() return (part.position - origin).Unit end)
+					if not okDistance or type(distance) ~= "number" then direction = nil end
+					if direction then
+						local hits = rayScan(origin, direction, ignore, 3)
+						local first = hits[1]
+						if first then
+							row.rayHit = fullName(first.part)
+							row.rayDist = first.distance
+							row.clear = (first.part == part.instance)
+						else
+							row.rayHit = "nothing"
+						end
+					end
+				end
+				rows[#rows + 1] = row
+			end
+		end
+		state.aim = rows
+	end
+
+	-- ---------------------------------------------------------------- sources
+
+	local HUNT_WORDS = {
+		fire = { "fireserver(", "invokeserver(" },
+		team = { "team", "friendly", "enemy", "ally", "squad" },
+			hit = { "damage", "headshot", "hitbox", "applydamage", "takedamage" },
+		aim = { "crosshair", "spread", "recoil", "aimpart", "aimtarget" },
+	}
+
+	local function scriptCandidates()
+		local out, seen = {}, {}
+		local function add(instance)
+			if instance == nil or seen[instance] then return end
+			seen[instance] = true
+			local class = field(instance, "ClassName")
+			if class == "LocalScript" or class == "ModuleScript" then out[#out + 1] = instance end
+		end
+		if type(getrunningscripts) == "function" then
+			local ok, list = pcall(getrunningscripts)
+			if ok and type(list) == "table" then
+				for index = 1, math.min(#list, 80) do add(list[index]) end
+			end
+		end
+		local roots = {
+			LocalPlayer and LocalPlayer:FindFirstChild("PlayerScripts"),
+			ReplicatedStorage, service("ReplicatedFirst"),
+		}
+		for _, root in ipairs(roots) do
+			if root then
+				local stack, guard = { root }, 0
+				while #stack > 0 and guard < 1500 and #out < 120 do
+					local node = table.remove(stack)
+					guard = guard + 1
+					add(node)
+					for _, child in ipairs(kids(node)) do stack[#stack + 1] = child end
+				end
+			end
+		end
+		return out
+		end
+
+	local function apiCollectSources()
+		if state.sourceAt then return end
+		state.sourceAt = nowElapsed()
+		local stats = { scripts = 0, tried = 0, bytes = 0, skipped = 0, lines = 0, ms = 0, note = nil }
+		if type(decompile) ~= "function" then
+			stats.note = "this executor has no decompile()"
+			state.source, state.sourceStats = {}, stats
+			return
+		end
+		local started = os.clock()
+		local rows = {}
+		local candidates = scriptCandidates()
+		stats.scripts = #candidates
+		for index, script in ipairs(candidates) do
+			if os.clock() - started > 6 then
+				stats.note = "stopped at the 6 s budget"
+				break
+			end
+			stats.tried = stats.tried + 1
+			local ok, source = pcall(decompile, script)
+			if ok and type(source) == "string" and #source > 40 then
+				if #source > 200000 then
+					stats.skipped = stats.skipped + 1
+				else
+					stats.bytes = stats.bytes + #source
+					local path = fullName(script)
+					local kept = 0
+					for line in string.gmatch(source, "[^\n]+") do
+						stats.lines = stats.lines + 1
+						if kept < 10 and #line < 400 then
+							local lower = string.lower(line)
+							local kind = nil
+							for _, word in ipairs(HUNT_WORDS.fire) do
+								if string.find(lower, word, 1, true) then kind = "fire" break end
+							end
+							if not kind and string.find(lower, "team", 1, true) then kind = "team" end
+							if not kind and string.find(lower, "friendly", 1, true) then kind = "team" end
+							if not kind and string.find(lower, "enemy", 1, true) then kind = "team" end
+							if not kind then
+								for _, word in ipairs(HUNT_WORDS.hit) do
+									if string.find(lower, word, 1, true) then kind = "hit" break end
+								end
+							end
+							if not kind then
+								for _, word in ipairs(HUNT_WORDS.aim) do
+									if string.find(lower, word, 1, true) then kind = "aim" break end
+								end
+							end
+							if kind then
+								kept = kept + 1
+								local text = line
+								text = text:gsub("^%s+", ""):gsub("%s+$", "")
+								rows[#rows + 1] = { path = path, kind = kind, text = text:sub(1, 220) }
+								if #rows >= 400 then break end
+							end
+						end
+						if #rows >= 400 then break end
+					end
+				end
+			end
+			if index % 6 == 0 then task.wait() end
+			if #rows >= 400 then stats.note = "match cap reached" break end
+		end
+		stats.ms = (os.clock() - started) * 1000
+		state.source, state.sourceStats = rows, stats
+		live(string.format("SOURCE HUNT: %d scripts, %d matches, %.0f ms", stats.tried, #rows, stats.ms))
+	end
+
+	-- ---------------------------------------------------------------- collect
+
+	local function apiCollect()
+		if state.collected then return end
+		state.collected = true
+		state.collectedAt = nowElapsed()
+		local started = os.clock()
+		pcall(apiCollectTools)
+		pcall(apiCollectTeams)
+		pcall(apiCollectRemotes)
+		pcall(apiCollectAim)
+		state.ms = (os.clock() - started) * 1000
+		local markers = 0
+		for _ in pairs(state.markerNames) do markers = markers + 1 end
+		live(string.format("DEEPER at %.1fs: tools=%d bodies=%d markers=%d rules=%d remotes=%d (%.0f ms)",
+			state.collectedAt, #state.tools, #state.rows, markers, #state.rules, #state.remoteRows, state.ms))
+	end
+
+	local function apiWantCollect(second)
+		if state.collected then return false end
+		if _G.FRONTLINES_DUMP_DEEPER == false then return false end
+		return second >= math.max(6, math.floor(DURATION * 0.6))
+	end
+
+	local function apiFinish()
+		if _G.FRONTLINES_DUMP_DEEPER == false then return end
+		pcall(apiCollect)
+		pcall(apiCollectSources)
+	end
+
+	-- ----------------------------------------------------------------- report
+
+	local function clickLines()
+		local lines = {}
+		local when = state.clickAt and string.format("%.1fs", state.clickAt) or "never"
+		lines[#lines + 1] = string.format("ran=%s  tool=%s  verdict=%s  note=%s",
+			state.clickRan and "yes" or "no", tostring(state.clickTool or "?"),
+			state.clickWorked or "nothing fired", tostring(state.clickNote or "-"))
+		if #state.clickRows == 0 then
+			lines[#lines + 1] = "no method was tried. Hold the gun and keep the run going: the test waits for a Tool."
+			return lines
+		end
+		lines[#lines + 1] = string.format("test started at %s  (methods are tried in order until one fires)", when)
+		lines[#lines + 1] = "columns: method -> activated  calls  fire-calls  ammo  error"
+		for _, row in ipairs(state.clickRows) do
+			lines[#lines + 1] = string.format("  %-38s %s act=%d call=%d fire=%d %s%s",
+				row.label, (row.worked and "FIRED " or "no    "), row.act, row.call, row.fire,
+				row.ammo and ("ammo " .. row.ammo) or "",
+				row.err and ("  ERROR " .. row.err) or "")
+			if row.hint then
+				lines[#lines + 1] = "      (outgoing calls moved but the tool never activated - not a shot on its own)"
+			end
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "Tool.Activated is the game's own 'the weapon was used' signal; ammo is a value inside"
+		lines[#lines + 1] = "the tool whose name reads like ammo and whose number moved. Either one proves a shot."
+		lines[#lines + 1] = "_G.FRONTLINES_DUMP_CLICK_TEST = false turns this test off (it fires the gun on purpose)."
+		return lines
+	end
+
+	local function toolLines()
+		local lines = {}
+		if #state.tools == 0 then
+			lines[#lines + 1] = "no Tool found in the character, the Backpack or StarterPack at collect time"
+			lines[#lines + 1] = "hold the gun for the whole run: the anatomy is read once, at 60% of the dump"
+			return lines
+		end
+		local equipped = equippedTool()
+		lines[#lines + 1] = string.format("tools=%d  equipped now=%s  collected at %s",
+			#state.tools, equipped and tostring(field(equipped, "Name")) or "nothing",
+			state.toolsAt and string.format("%.1fs", state.toolsAt) or "?")
+		lines[#lines + 1] = ""
+		for _, tool in ipairs(state.tools) do
+			lines[#lines + 1] = string.format("--- %s  (%s)", tool.name, tool.path)
+			lines[#lines + 1] = string.format("    Enabled=%s RequiresHandle=%s CanBeDropped=%s",
+				tostring(tool.enabled), tostring(tool.handle), tostring(tool.canBeDropped))
+			if tool.attrs then lines[#lines + 1] = "    attributes: " .. tool.attrs end
+			if #tool.tags > 0 then lines[#lines + 1] = "    tags: " .. table.concat(tool.tags, ",") end
+			if #tool.values > 0 then lines[#lines + 1] = "    values: " .. table.concat(tool.values, "  ") end
+			if #tool.children > 0 then lines[#lines + 1] = "    children: " .. table.concat(tool.children, "  ") end
+			local function signalText(label, info)
+				if not info then return end
+				if info.count == nil then
+					lines[#lines + 1] = string.format("    %s: connections unknown (no getconnections)", label)
+					return
+				end
+				lines[#lines + 1] = string.format("    %s: %d connection(s)", label, info.count)
+				for _, handler in ipairs(info.handlers) do
+					lines[#lines + 1] = string.format("      %s  at %s", handler.name, handler.source)
+					if #handler.ups > 0 then
+						lines[#lines + 1] = "        upvalues: " .. table.concat(handler.ups, "; ")
+					end
+				end
+			end
+			signalText("Activated", tool.act)
+			signalText("Equipped", tool.equip)
+			signalText("Deactivated", tool.deact)
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "A tool with 0 Activated connections does not act on a click at all: firing it has to"
+		lines[#lines + 1] = "go through whatever remote its handler closes over (printed above as an upvalue)."
+		return lines
+	end
+
+	local function remoteLines()
+		local lines = {}
+		if #state.remoteRows == 0 then
+			lines[#lines + 1] = "no remote with a live client listener was found"
+			lines[#lines + 1] = "(getconnections is unavailable, or the remotes have no OnClientEvent handler this run)"
+			return lines
+		end
+		lines[#lines + 1] = string.format("%d remotes with client listeners, collected at %s",
+			#state.remoteRows, state.remotesAt and string.format("%.1fs", state.remotesAt) or "?")
+		local shotSounding = 0
+		for _, row in ipairs(state.remoteRows) do
+			if hasWord(row.name, SHOT_WORDS) then shotSounding = shotSounding + 1 end
+		end
+		lines[#lines + 1] = string.format("names that look like a shot: %d", shotSounding)
+		lines[#lines + 1] = ""
+		for _, row in ipairs(state.remoteRows) do
+			local marker = hasWord(row.name, SHOT_WORDS) and "*" or " "
+			lines[#lines + 1] = string.format("%s %s  (%s, listeners=%s)", marker, row.path, row.class, tostring(row.listeners))
+			for _, handler in ipairs(row.handlers) do
+				lines[#lines + 1] = string.format("    %s at %s", handler.name, handler.source)
+				if #handler.ups > 0 then
+					lines[#lines + 1] = "      upvalues: " .. table.concat(handler.ups, "; ")
+				end
+			end
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "A '*' remote is worth trying by hand. A handler whose upvalues name the tool or the"
+		lines[#lines + 1] = "gun is stronger evidence than the remote's own name."
+		return lines
+	end
+
+	local function teamLines()
+		local lines = {}
+		local localRow = state.mine
+		if not localRow then
+			lines[#lines + 1] = "not collected yet (never reached 60% of the run alive)"
+			return lines
+		end
+		lines[#lines + 1] = string.format("LOCAL %s  Player.Team=%s  body=%s  parts=%d",
+			localRow.name, localRow.team, localRow.uni, localRow.parts)
+		if localRow.playerAttrs then lines[#lines + 1] = "  player attributes: " .. localRow.playerAttrs end
+		if #localRow.playerTags > 0 then lines[#lines + 1] = "  player tags: " .. table.concat(localRow.playerTags, ",") end
+		if localRow.charAttrs then lines[#lines + 1] = "  character attributes: " .. localRow.charAttrs end
+		if #localRow.charTags > 0 then lines[#lines + 1] = "  character tags: " .. table.concat(localRow.charTags, ",") end
+		if #localRow.markers > 0 then
+			lines[#lines + 1] = "  own markers: " .. table.concat(localRow.markers, " | ")
+		else
+			lines[#lines + 1] = "  own markers: none (your body carries no marker this run)"
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = string.format("bodies=%d  labelled by the game's own markers=%s",
+			#state.rows, tostring(state.labelled or 0))
+		if #state.rows == 0 then
+			lines[#lines + 1] = "no Workspace.soldier_model at collect time"
+		else
+			lines[#lines + 1] = "columns: body dist parts health side  markers"
+			for _, row in ipairs(state.rows) do
+				lines[#lines + 1] = string.format("  %-22s %5s %3d %5s %-8s %s",
+					row.name .. (row.owner and (" [" .. row.owner .. "]") or ""),
+					row.dist and string.format("%.0f", row.dist) or "?",
+					row.parts, tostring(row.health or "?"), tostring(row.side or "unknown"),
+					#row.markers > 0 and table.concat(row.markers, " | ") or "-")
+				if row.attrs then lines[#lines + 1] = "       attrs: " .. row.attrs end
+				if #row.tags > 0 then lines[#lines + 1] = "       tags: " .. table.concat(row.tags, ",") end
+			end
+		end
+		lines[#lines + 1] = ""
+		local markerNames = {}
+		for name, count in pairs(state.markerNames) do
+			markerNames[#markerNames + 1] = { name = name, count = count }
+		end
+		table.sort(markerNames, function(a, b) return a.count > b.count end)
+		if #markerNames > 0 then
+			local parts = {}
+			for index = 1, math.min(#markerNames, 16) do
+				parts[#parts + 1] = markerNames[index].name .. "x" .. markerNames[index].count
+			end
+			lines[#lines + 1] = "marker names seen: " .. table.concat(parts, ", ")
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "RULE SCORE  (each feature, scored only on bodies the game itself labelled)"
+		lines[#lines + 1] = "columns: purity  hit/total  side  feature"
+		local perfect = 0
+		for index, rule in ipairs(state.rules) do
+			if index > 20 then break end
+			if rule.purity >= 0.999 and rule.total >= 2 then perfect = perfect + 1 end
+			lines[#lines + 1] = string.format("  %5.2f  %d/%-3d %-8s %s",
+				rule.purity, rule.hit, rule.total, rule.side, rule.feature)
+		end
+		if #state.rules == 0 then
+			lines[#lines + 1] = "  no feature could be scored: no body carried a friendly/enemy marker this run"
+		end
+		lines[#lines + 1] = ""
+		if perfect > 0 then
+			lines[#lines + 1] = string.format("%d feature(s) split the labelled bodies perfectly. The top one is the rule the hub"
+				.. " should use instead of guessing from the marker alone.", perfect)
+		else
+			lines[#lines + 1] = "No feature split the bodies perfectly. Keep the marker rule: friendly_marker = teammate,"
+			lines[#lines + 1] = "an unmarked non-local body = enemy (that is what the hub does today)."
+		end
+		return lines
+	end
+
+	local function aimLines()
+		local lines = {}
+		if not state.aim then
+			lines[#lines + 1] = "not collected yet"
+			return lines
+		end
+		if #state.aim == 0 then
+			lines[#lines + 1] = "no soldier body with a part at collect time"
+			return lines
+		end
+		lines[#lines + 1] = "columns: body  aim part  why  size  dist  first ray hit  clear"
+		local clear, blocked = 0, 0
+		for _, row in ipairs(state.aim) do
+			local size = "?"
+			if row.size then
+				size = string.format("%.1fx%.1fx%.1f", row.size.X or 0, row.size.Y or 0, row.size.Z or 0)
+			end
+			lines[#lines + 1] = string.format("  %-20s %-14s %-14s %-18s %5s  %s  %s",
+				row.name, row.part, row.why, size,
+				row.dist and string.format("%.0f", row.dist) or "?",
+				tostring(row.rayHit or "not cast"),
+				row.clear == true and "yes" or (row.clear == false and "no" or "?"))
+			if row.clear == true then clear = clear + 1 elseif row.clear == false then blocked = blocked + 1 end
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = string.format("line of sight: clear=%d  blocked=%d  (ray from the camera to the chosen part)", clear, blocked)
+		lines[#lines + 1] = "A blocked ray means an aim that only turns the camera cannot hit: the wall is in the way,"
+		lines[#lines + 1] = "so the shot has to be re-aimed at the server (silent aim) or the target has to be visible."
+		return lines
+	end
+
+	local function sourceLines()
+		local lines = {}
+		local stats = state.sourceStats
+		if not stats then
+			lines[#lines + 1] = "not run yet"
+			return lines
+		end
+		lines[#lines + 1] = string.format("scripts=%d tried=%d bytes=%d lines=%d matches=%d skippedBig=%d %.0f ms %s",
+			stats.scripts, stats.tried, stats.bytes, stats.lines, #(state.source or {}), stats.skipped, stats.ms,
+			tostring(stats.note or ""))
+		local order = { { "fire", "FIRESERVER / INVOKESERVER CALL SITES (the payload the game really sends)" },
+			{ "team", "TEAM CODE" }, { "hit", "DAMAGE / HIT CODE" }, { "aim", "AIM / SPREAD CODE" } }
+		for _, group in ipairs(order) do
+			lines[#lines + 1] = ""
+			lines[#lines + 1] = group[2]
+			local shown = 0
+			for _, row in ipairs(state.source or {}) do
+				if row.kind == group[1] and shown < 60 then
+					shown = shown + 1
+					lines[#lines + 1] = "  " .. row.path:sub(-70) .. "  " .. row.text
+				end
+			end
+			if shown == 0 then lines[#lines + 1] = "  (none)" end
+		end
+		return lines
+	end
+
+	-- ----------------------------------------------------------------- verdict
+
+	local function remoteCandidates()
+		local seen, ranked = {}, {}
+		local function bump(name, reason, weight)
+			if not name or name == "" then return end
+			local row = seen[name]
+			if not row then
+				row = { name = name, score = 0, reasons = {} }
+				seen[name] = row
+				ranked[#ranked + 1] = row
+			end
+			row.score = row.score + weight
+			if #row.reasons < 4 then row.reasons[#row.reasons + 1] = reason end
+		end
+		for _, row in ipairs(state.remoteRows) do
+			for _, handler in ipairs(row.handlers) do
+				for _, up in ipairs(handler.ups) do
+					local lower = string.lower(up)
+					for _, tool in ipairs(state.tools) do
+						if #tool.name >= 3 and string.find(lower, string.lower(tool.name), 1, true) then
+							bump(tostring(row.name), "handler closes over tool " .. tool.name, 3)
+						end
+					end
+				end
+			end
+			if hasWord(row.name, SHOT_WORDS) then
+				bump(tostring(row.name), "the name reads like a shot", 2)
+			end
+		end
+		for _, item in ipairs(state.source or {}) do
+			if item.kind == "fire" then
+				local before = string.match(item.text, "([%w_]+)%s*:FireServer")
+				if before then bump(before, "called in " .. item.path:sub(-46), 4) end
+			end
+		end
+		table.sort(ranked, function(a, b) return a.score > b.score end)
+		return ranked
+	end
+
+	local function verdictLines()
+		local lines = {}
+		local stamp = state.collectedAt and string.format("%.1fs", state.collectedAt) or "never"
+		lines[#lines + 1] = string.format("collected=%s  bodies=%d  markers=%d  tools=%d  source matches=%d",
+			stamp, #state.rows, countOf(state.markerNames), #state.tools, #(state.source or {}))
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "1. THE SHOT"
+		if state.clickWorked then
+			lines[#lines + 1] = "   WORKS: " .. tostring(state.clickWorked) .. " fired the tool."
+			lines[#lines + 1] = "   Tell the hub to use that one method and leave the others out."
+		elseif state.clickRan then
+			lines[#lines + 1] = "   NOTHING FIRED THE GUN: no Tool.Activated, no ammo change, from any method."
+			lines[#lines + 1] = "   The click is not what fires this weapon. Use the remote below instead."
+		else
+			lines[#lines + 1] = "   NOT TESTED: " .. tostring(state.clickNote or "the run never held a tool")
+		end
+		local candidates = remoteCandidates()
+		if #candidates > 0 then
+			lines[#lines + 1] = "   shoot remote, best first:"
+			for index = 1, math.min(#candidates, 5) do
+				lines[#lines + 1] = string.format("   %d. %s  score=%d  (%s)",
+					index, candidates[index].name, candidates[index].score,
+					table.concat(candidates[index].reasons, "; "))
+			end
+		else
+			lines[#lines + 1] = "   no shoot remote candidate: no handler closed over a tool and no source call site was found."
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "2. THE TEAM"
+		local best = nil
+		for _, rule in ipairs(state.rules) do
+			if rule.purity >= 0.999 and rule.total >= 2 then best = rule break end
+		end
+		if best then
+			lines[#lines + 1] = string.format("   RULE: %s means %s (%d of %d labelled bodies, no error).",
+				best.feature, best.side, best.hit, best.total)
+		elseif state.labelled and state.labelled > 0 then
+			lines[#lines + 1] = string.format("   no clean rule on %d labelled bodies. Keep the marker rule.", state.labelled)
+		else
+			lines[#lines + 1] = "   no body carried a friendly or enemy marker: the label rule cannot be checked this run."
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "3. THE AIM"
+		if state.aim and #state.aim > 0 then
+			local first = state.aim[1]
+			local anyClear = 0
+			for _, row in ipairs(state.aim) do if row.clear == true then anyClear = anyClear + 1 end end
+			lines[#lines + 1] = string.format("   aim at %s (%s). %d of %d bodies have a clear ray from the camera.",
+				first.part, first.why, anyClear, #state.aim)
+		else
+			lines[#lines + 1] = "   no body part was measured (no soldier body at collect time)."
+		end
+		lines[#lines + 1] = ""
+		lines[#lines + 1] = "4. WHAT TO DO"
+		if state.clickWorked then
+			lines[#lines + 1] = "   The gun fires from the client. Aim only has to turn the camera to the target part"
+			lines[#lines + 1] = "   and click with the method that worked here."
+		else
+			lines[#lines + 1] = "   The gun did not fire from a click. Fire the shoot remote by hand with the payload from"
+			lines[#lines + 1] = "   SOURCE HUNT, or run the direct call against that one remote instead of all of them."
+		end
+		return lines
+	end
+
+	local function apiDigest()
+		if not state.collected and #state.clickRows == 0 then return nil end
+		local ok, text = pcall(function() return table.concat(verdictLines(), "\n") end)
+		if ok then return text end
+		return nil
+	end
+
+	local api = {
+		clickTest = apiClickTest,
+		collect = apiCollect,
+		wantCollect = apiWantCollect,
+		finish = apiFinish,
+		clickLines = clickLines,
+		toolLines = toolLines,
+		remoteLines = remoteLines,
+		teamLines = teamLines,
+		aimLines = aimLines,
+		sourceLines = sourceLines,
+		verdictLines = verdictLines,
+		digest = apiDigest,
+	}
+	return api
+end)()
+
 local function buildReport()
 	local sections = {}
 	local function section(title, lines)
@@ -5167,6 +6329,13 @@ local function buildReport()
 	local plan = {
 		{ "RUN HEALTH (read this first)", REPORT.runHealthLines },
 		{ "EXECUTOR / AGENT (can the hub start the agent?)", executorAgentLines },
+		{ "FINAL VERDICT (read this, then set the hub)", REPORT.DEEPER.verdictLines },
+		{ "CLICK TEST (which method fires the gun)", REPORT.DEEPER.clickLines },
+		{ "GUN / TOOL ANATOMY (values and the game's own handlers)", REPORT.DEEPER.toolLines },
+		{ "REMOTE HANDLERS (who listens, and what they close over)", REPORT.DEEPER.remoteLines },
+		{ "TEAM SIGNALS (markers, tags, attributes, scored)", REPORT.DEEPER.teamLines },
+		{ "AIM GEOMETRY (the part to aim at, and what the ray hits)", REPORT.DEEPER.aimLines },
+		{ "SOURCE HUNT (the client's own shoot/team code)", REPORT.DEEPER.sourceLines },
 		{ "SHOTS SEEN", shotsSeenLines },
 		{ "SHOT AUDIT (every click and what the client saw)", REPORT.shotAuditLines },
 		{ "AIM TIMELINE (did the crosshair converge)", REPORT.aimTimelineLines },
@@ -7640,6 +8809,11 @@ for second = 1, DURATION do
 	-- Deferred packet work: format/decode/stream batches of the queue we built
 	-- inside the network callback, in a few ms per second instead of per packet.
 	pcall(PKT.drain, 400)
+	-- v4.0: one controlled click test (it fires the gun on purpose), then the
+	-- anatomy/team/aim pass at 60% of the run. Both are one-shot and both catch
+	-- their own errors, so a game quirk cannot cost the whole dump.
+	if second >= 3 and second <= 15 then pcall(REPORT.DEEPER.clickTest) end
+	if REPORT.DEEPER.wantCollect(second) then pcall(REPORT.DEEPER.collect) end
 	if not visuals.bound and not visuals.connection then pcall(updateVisuals) end
 	-- Safety net: one guaranteed trace per second even if the render binding
 	-- silently fails on this executor.
@@ -7701,6 +8875,8 @@ DIRECT.stop()
 pcall(PKT.drain, 1000000)
 -- Before stop(): the deep pass still wants the log/error connections, and it
 -- writes its own capped files under frontlines/dumps/scripts_<timestamp>/.
+-- Before deepFinish: it stops the log connection the source hunt does not use.
+step("deeperFinish", REPORT.DEEPER.finish)
 step("deepFinish", DEEP.finish)
 stop()
 flushLive(true)
@@ -7773,6 +8949,16 @@ elseif type(setclipboard) == "function" and #shotLines > 0 then
 	print("[Frontlines Dump] last shot-like calls copied to clipboard")
 end
 
+-- v4.0: the verdict is the one block to read after the run. Print it and put
+-- it on the clipboard, so it can be pasted without opening the report.
+local deepDigest = REPORT.DEEPER.digest()
+if deepDigest then
+	print(deepDigest)
+	if type(setclipboard) == "function" then
+		pcall(setclipboard, deepDigest)
+		print("[Frontlines Dump] FINAL VERDICT copied to clipboard")
+	end
+end
 setNotice("● DUMP SAVED", string.format("calls %d   shots %d   in %d", callTotal, shotTotal, incomingTotal),
 	Color3.fromRGB(120, 235, 160))
 if NOTICE.instance then
