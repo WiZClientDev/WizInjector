@@ -6,7 +6,7 @@
 		loadstring(game:HttpGet("https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/zosamurai/scripts/zo_all.lua"))()
 
 	It downloads zosamurai.lua from the same repo and runs it. That file loads the
-	Voodoo library 1.4.0 from its raw URL and builds the menu.
+	Voodoo library 1.10.0 from its raw URL and builds the menu.
 
 	There is no dumper here. The dumper is a separate file in the same folder
 	(zosamurai_dump.lua) and this loader does not start it.

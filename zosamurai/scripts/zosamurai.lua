@@ -27,7 +27,7 @@
 -- gate, and reuses an already-loaded instance when it is the right build.
 local BASE = "https://raw.githubusercontent.com/WiZClientDev/VoodoRobloxStuff/main/Voodoo"
 local LIB_URL = BASE .. "/Voodoo.lua"
-local REQUIRED = "1.4.0"
+local REQUIRED = "1.10.0"
 local env = (getgenv and getgenv()) or _G
 
 local function loadFailure(reason)
@@ -417,35 +417,25 @@ EspSection:Toggle({
 		end
 	end,
 })
-EspSection:Toggle({
-	Title = "Show names",
-	Default = true,
-	Callback = function(state)
-		esp.names = state
-	end,
-})
-EspSection:Toggle({
-	Title = "Show health",
-	Default = true,
-	Callback = function(state)
-		esp.health = state
-	end,
-})
-EspSection:Toggle({
-	Title = "Show weapon",
-	Desc = "Reads the Tool in their character (Katana, Naginata, …)",
-	Default = true,
-	Callback = function(state)
-		esp.weapon = state
-	end,
-})
-EspSection:Toggle({
-	Title = "Show parry flag",
-	Desc = "Enemy tools with Parry = true get a PARRY tag (from the dump)",
-	Default = true,
-	Callback = function(state)
-		esp.parry = state
-	end,
+-- One multi-select row replaces four toggles (Voodoo MultiDropdown).
+-- The weapon field also carries the PARRY tag, so Parry needs Weapon on.
+local function espTagFields(values)
+	local picked = {}
+	for _, value in ipairs(values or {}) do
+		picked[value] = true
+	end
+	esp.names = picked.Name == true
+	esp.health = picked.Health == true
+	esp.weapon = picked.Weapon == true
+	esp.parry = picked.Parry == true
+end
+
+EspSection:MultiDropdown({
+	Title = "Tag fields",
+	Desc = "What the tag above each player shows",
+	Values = { "Name", "Health", "Weapon", "Parry" },
+	Default = { "Name", "Health", "Weapon", "Parry" },
+	Callback = espTagFields,
 })
 EspSection:Slider({
 	Title = "Max distance",
@@ -877,9 +867,11 @@ task.spawn(function()
 	end
 end)
 
-local CombatFacts = Combat:Section({ Title = "Dump facts" })
-CombatFacts:Label("Katana perfect block window 0.30 s\nNPC tools carry Parry = true\none skin has CannotParry = true\nthe swing call is ReplicatedStorage.WeaponR:FireServer(\"Swing\", tool) in a public source, not fired here",
-	{ Wrapped = true, Height = 78 })
+local CombatFacts = Combat:Section({ Title = "Read-only" })
+CombatFacts:Paragraph({
+	Title = "Dump facts",
+	Content = "Katana perfect block window 0.30 s. NPC tools carry Parry = true. One skin has CannotParry = true. A public source shows the swing call ReplicatedStorage.WeaponR:FireServer(\"Swing\", tool). This tab never fires it.",
+})
 
 -- ── skins tab ──────────────────────────────────────────────────────────────
 -- The catalog is read live, not copied from the dump, because the shop can add
@@ -965,6 +957,30 @@ local skinDropdown = SkinSection:Dropdown({
 			if entry.label == value then selectedSkin = entry break end
 		end
 		if skinInfo then pcall(function() skinInfo:SetText(skinInfoText()) end) end
+	end,
+})
+
+-- Live filter: rebuilds the dropdown list from what is typed. Only labels are
+-- matched, so the selection still points at a real catalog entry.
+SkinSection:Input({
+	Title = "Filter skins",
+	Desc = "Type part of a weapon or skin name",
+	Placeholder = "katana, blood, …",
+	Live = true,
+	MaxLength = 40,
+	Callback = function(text)
+		text = string.lower(text or "")
+		local list = {}
+		for _, entry in ipairs(skinEntries) do
+			if text == "" or string.find(string.lower(entry.label), text, 1, true) then
+				list[#list + 1] = entry.label
+			end
+		end
+		if #list == 0 then
+			list[1] = "(no skin matches)"
+		end
+		skinDropdown:Refresh(list)
+		skinDropdown:Set(list[1], true)
 	end,
 })
 
@@ -1121,6 +1137,16 @@ Utility:Toggle({
 		Library:SetKeybindList(state)
 	end,
 })
+-- "Always" fires once on press, so this is a plain hotkey, not a toggle.
+Utility:Keybind({
+	Title = "Unload key",
+	Desc = "Press to remove the menu",
+	Default = Enum.KeyCode.End,
+	Mode = "Always",
+	Callback = function()
+		Library:Unload()
+	end,
+})
 
 local Session = Misc:Section({ Title = "Session" })
 Session:Button({
@@ -1147,6 +1173,7 @@ Session:Button({
 Session:Button({
 	Title = "Unload menu",
 	Desc = "Remove the UI and restore lighting",
+	Style = "Danger",
 	Callback = function()
 		Library:Unload()
 	end,
