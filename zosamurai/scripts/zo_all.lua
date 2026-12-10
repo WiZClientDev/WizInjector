@@ -23,7 +23,7 @@ local BASE = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/zo
 -- raw.githubusercontent caches a branch for a few minutes after a push. When the
 -- download fails or comes back short, try the same file at a fixed commit so a
 -- fresh push never breaks the loadstring.
-local FALLBACK = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/c2de0341c686a605586d612056146a214901f43e/zosamurai/scripts"
+local FALLBACK = "https://raw.githubusercontent.com/WiZClientDev/WizInjector/6840ea25b4fe7d38ecfad7f12948aa0ae8bddb96/zosamurai/scripts"
 local RETRIES = 2
 
 local FILE = "zosamurai.lua"
