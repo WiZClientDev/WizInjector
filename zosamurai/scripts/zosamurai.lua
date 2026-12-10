@@ -211,6 +211,14 @@ local function serverLines()
 	local weapon = LocalPlayer:GetAttribute("LastWeaponKill")
 	local where = LocalPlayer:GetAttribute("CurrentLocation")
 	lines[#lines + 1] = "weapon    " .. tostring(weapon or "none yet") .. " · " .. tostring(where or "?")
+	local okPing, ping = pcall(function()
+		local stats = game:GetService("Stats")
+		return math.floor(tonumber(stats.Network.ServerStatsItem["Data Ping"]:GetValue()) or 0)
+	end)
+	lines[#lines + 1] = "ping      " .. ((okPing and ping and ping > 0) and (ping .. " ms") or "no reading")
+	local tool = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Tool")
+	local window = tool and tool:GetAttribute("PerfectBlockWindow")
+	lines[#lines + 1] = "parry     " .. (window and string.format("window %.2f s", window) or "no window on this tool")
 	return lines
 end
 
@@ -256,6 +264,8 @@ local esp = {
 	names = true,
 	health = true,
 	weapon = true,
+	-- the dump proved enemy NPC tools carry Parry = true; show it in the tag
+	parry = true,
 	maxDistance = 1500,
 	fill = Color3.fromRGB(225, 66, 66),
 	outline = Color3.fromRGB(255, 255, 255),
@@ -352,6 +362,9 @@ local function espTag(player, humanoid, character)
 		local tool = character:FindFirstChildOfClass("Tool")
 		if tool then
 			parts[#parts + 1] = tool.Name
+			if esp.parry and tool:GetAttribute("Parry") == true then
+				parts[#parts + 1] = "PARRY"
+			end
 		end
 	end
 	return table.concat(parts, "  ")
@@ -424,6 +437,14 @@ EspSection:Toggle({
 	Default = true,
 	Callback = function(state)
 		esp.weapon = state
+	end,
+})
+EspSection:Toggle({
+	Title = "Show parry flag",
+	Desc = "Enemy tools with Parry = true get a PARRY tag (from the dump)",
+	Default = true,
+	Callback = function(state)
+		esp.parry = state
 	end,
 })
 EspSection:Slider({
@@ -777,6 +798,88 @@ task.spawn(function()
 		task.wait(0.1)
 	end
 end)
+
+-- ── combat tab ────────────────────────────────────────────────────────────
+-- Everything here is read from the live game, nothing is fired. The parry
+-- window is the tool attribute PerfectBlockWindow (0.3 s on Katana in the dump),
+-- not a guessed animation length.
+local Combat = Window:Tab({ Title = "Combat", Icon = "combat" })
+
+local combatState = { window = nil, seen = 0 }
+
+local function toolOf(character)
+	return character and character:FindFirstChildOfClass("Tool") or nil
+end
+
+local function attr(inst, name)
+	if inst == nil then return nil end
+	local ok, value = pcall(function() return inst:GetAttribute(name) end)
+	return ok and value or nil
+end
+
+local function pingValue()
+	local ok, value = pcall(function()
+		local stats = game:GetService("Stats")
+		local ping = stats.Network.ServerStatsItem["Data Ping"]
+		return math.floor(tonumber(ping:GetValue()) or 0)
+	end)
+	if ok and value and value > 0 then return value end
+	return nil
+end
+
+local function combatLines()
+	local character = LocalPlayer.Character
+	local tool = toolOf(character)
+	local lines = {}
+	local window = attr(tool, "PerfectBlockWindow")
+	if window ~= nil then combatState.window = tonumber(window) end
+	lines[#lines + 1] = string.format("weapon    %s", tool and tool.Name or "none equipped")
+	lines[#lines + 1] = string.format("parry     %s · block %s · stunned %s",
+		tostring(attr(tool, "Parry")), tostring(attr(tool, "Blocking")), tostring(attr(tool, "Stunned")))
+	lines[#lines + 1] = string.format("window    %s",
+		combatState.window and string.format("%.2f s perfect block", combatState.window) or "not seen yet")
+	lines[#lines + 1] = string.format("ping      %s", pingValue() and (pingValue() .. " ms") or "no reading")
+	lines[#lines + 1] = string.format("damage    %s points", tostring(attr(tool, "TotalDmgPoints") or "none"))
+
+	local nearest = targetState.nearest
+	if nearest then
+		local enemyTool = toolOf(nearest.model)
+		lines[#lines + 1] = string.format("nearest   %s  %.1f m  hp %d",
+			nearest.name, nearest.distance, math.floor(nearest.health + 0.5))
+		lines[#lines + 1] = string.format("their     %s · parry %s · safezone %s",
+			enemyTool and enemyTool.Name or "no tool",
+			tostring(attr(enemyTool, "Parry")), tostring(attr(enemyTool, "CantKickInSafezone")))
+	else
+		lines[#lines + 1] = "nearest   none in range"
+	end
+	lines[#lines + 1] = "Block at the swing, then a swing inside the window parries."
+	return table.concat(lines, "\n")
+end
+
+local CombatLive = Combat:Section({ Title = "Live" })
+local combatLabel = CombatLive:Label("reading…", { Wrapped = true, Height = 130 })
+CombatLive:Label("Read-only. No remote is fired from this tab.", { TextSize = 10 })
+CombatLive:Button({
+	Title = "Copy combat info",
+	Desc = "Weapon, parry window, ping, nearest enemy",
+	Callback = function()
+		Library:Copy(combatLines(), "Combat info copied")
+	end,
+})
+
+task.spawn(function()
+	while not unloaded do
+		local ok, text = pcall(combatLines)
+		if ok and combatLabel then
+			pcall(function() combatLabel:SetText(text) end)
+		end
+		task.wait(1)
+	end
+end)
+
+local CombatFacts = Combat:Section({ Title = "Dump facts" })
+CombatFacts:Label("Katana perfect block window 0.30 s\nNPC tools carry Parry = true\none skin has CannotParry = true\nthe swing call is ReplicatedStorage.WeaponR:FireServer(\"Swing\", tool) in a public source, not fired here",
+	{ Wrapped = true, Height = 78 })
 
 -- ── skins tab ──────────────────────────────────────────────────────────────
 -- The catalog is read live, not copied from the dump, because the shop can add
