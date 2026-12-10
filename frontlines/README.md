@@ -95,6 +95,27 @@ collected=18.2s  bodies=9  markers=4  tools=1  source matches=37
 4. WHAT TO DO
 ```
 
+### Running it
+
+Three ways, all with the same dumper:
+
+| How | Line |
+| --- | --- |
+| The loader (recommended) | `loadstring(game:HttpGet("https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/frontlines/scripts/frontlines_dump_load.lua"))()` |
+| The dump directly | `loadstring(game:HttpGet("https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/frontlines/scripts/frontlines_dump.lua"))()` |
+| The menu | Dump tab -> **Run dumper** |
+
+The loader (`scripts/frontlines_dump_load.lua`) is small and prints every stage:
+bytes downloaded, whether the chunk compiled, and the exact run error. It shows
+the same lines on a small panel at the top of the screen, so a silent executor
+console is no longer a dead end. When the direct line seems to do nothing, run
+the loader and send the first lines it prints.
+
+**Run dumper** in the menu reads the local path when a file is there, and
+downloads the published copy when it is not. A fresh executor install used to
+end with nothing happening; it now names the failing stage in the console and in
+a notification.
+
 ## Live logging and the on-screen panel
 
 The `.log` file is written **while you play**, not dumped at the end. With

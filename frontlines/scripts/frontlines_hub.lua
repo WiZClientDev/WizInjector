@@ -150,6 +150,7 @@ local CFG = {
 
 	-- dump
 	dumpPath = "frontlines/scripts/frontlines_dump.lua",
+	dumpSeconds = 60,
 	quiet = true,
 }
 env.FRONTLINES_HUB = CFG
@@ -1138,27 +1139,74 @@ end
 --==========================================================================
 local dump = { running = false, stop = nil }
 
+-- The dumper is 375 KB, so it is not pasted into the menu. The hub runs a
+-- local copy when the executor has one, and downloads the published copy when
+-- it does not. Every stage is reported: "nothing happened" is never an answer.
+local DUMP_URLS = {
+	"https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/frontlines/scripts/frontlines_dump.lua",
+	"https://cdn.jsdelivr.net/gh/WiZClientDev/WizInjector@main/frontlines/scripts/frontlines_dump.lua",
+}
+
+local function fetchDump()
+	for _, url in ipairs(DUMP_URLS) do
+		local ok, body = pcall(function() return game:HttpGet(url) end)
+		if ok and type(body) == "string" and #body > 100000
+			and string.find(body, "FRONTLINES Deep Dumper", 1, true) then
+			return body, url, nil
+		end
+		local why = ok and ("got " .. tostring(type(body) == "string" and #body or body) .. " from ") or "error from "
+		print("[frontlines] dump download failed: " .. why .. url)
+	end
+	return nil, nil, "No local file, and both download URLs failed"
+end
+
 local function runDump()
 	local path = tostring(CFG.dumpPath or "")
-	if path == "" then notify("Dump", "Set the file path first", "Warning") return end
-	if type(readfile) ~= "function" then notify("Dump", "This executor has no readfile", "Error") return end
-	local ok, source = pcall(readfile, path)
-	if not ok or not source then
-		notify("Dump", "Could not read " .. path, "Error")
-		return
+	local source, origin = nil, nil
+	-- Local file first: a dump someone copied in on purpose beats the published one.
+	if path ~= "" and type(readfile) == "function" then
+		local ok, text = pcall(readfile, path)
+		if ok and type(text) == "string" and #text > 1000 then
+			source, origin = text, path
+		end
 	end
+	if not source then
+		local body, url, why = fetchDump()
+		if not body then
+			print("[frontlines] dump: " .. tostring(why))
+			notify("Dump", tostring(why), "Error")
+			return
+		end
+		source, origin = body, url
+		print(string.format("[frontlines] dump downloaded: %d KB from %s", math.floor(#source / 1024), url))
+		notify("Dump", string.format("Downloaded %d KB", math.floor(#source / 1024)), "Info")
+	end
+	env.FRONTLINES_DUMP_SECONDS = tonumber(CFG.dumpSeconds) or 60
 	env.FRONTLINES_DUMP_QUIET = CFG.quiet == true
 	env.FRONTLINES_ESP_ALL_ENEMIES = CFG.allEnemies == true
 	env.FRONTLINES_ESP_HIGHLIGHT = CFG.highlight == true
 	if tostring(CFG.teamSig or "") ~= "" then
 		env.FRONTLINES_ESP_TEAM_SIG = string.lower(tostring(CFG.teamSig))
 	end
-	local chunk, compileError = loadstring(source)
-	if not chunk then notify("Dump", "Compile error: " .. tostring(compileError), "Error") return end
+	local compile = type(loadstring) == "function" and loadstring or load
+	if type(compile) ~= "function" then
+		notify("Dump", "This executor has no loadstring and no load", "Error")
+		return
+	end
+	local chunk, compileError = compile(source, "frontlines_dump")
+	if not chunk then
+		print("[frontlines] dump compile error: " .. tostring(compileError))
+		notify("Dump", "Compile error: " .. tostring(compileError), "Error")
+		return
+	end
 	local okRun, runError = pcall(chunk)
-	if not okRun then notify("Dump", "Run error: " .. tostring(runError), "Error") return end
+	if not okRun then
+		print("[frontlines] dump run error: " .. tostring(runError))
+		notify("Dump", "Run error: " .. tostring(runError), "Error")
+		return
+	end
 	dump.running = true
-	notify("Dump", "Started from " .. path, "Success")
+	notify("Dump", "Started: " .. tostring(origin):sub(-42), "Success")
 end
 
 local function stopDump()
@@ -1548,9 +1596,15 @@ local DumpSection = newSection(DumpTab, "Diagnostics")
 
 element(DumpSection, "Input", {
 	Title = "File path",
-	Desc = "Where the executor can read frontlines_dump.lua",
+	Desc = "A local dump to use first; leave it and the hub downloads the published one",
 	Default = CFG.dumpPath,
 	Callback = function(text) CFG.dumpPath = tostring(text or "") end,
+})
+element(DumpSection, "Slider", {
+	Title = "Dump seconds",
+	Desc = "How long the dumper samples the match",
+	Min = 10, Max = 180, Default = CFG.dumpSeconds, Step = 5, Suffix = "s",
+	Callback = function(value) CFG.dumpSeconds = value end,
 })
 element(DumpSection, "Toggle", {
 	Title = "Quiet live log",
@@ -1560,8 +1614,8 @@ element(DumpSection, "Toggle", {
 })
 element(DumpSection, "Button", {
 	Title = "Run dumper",
-	Desc = "Loads the file above, then it runs its own timed pass",
-	Callback = function() runDump() end,
+	Desc = "Reads the file above, or downloads the published dump, then runs its timed pass",
+	Callback = function() pcall(runDump) end,
 })
 element(DumpSection, "Button", {
 	Title = "Stop dumper",
@@ -1615,7 +1669,7 @@ element(AboutSection, "Button", {
 local buildLabel = element(AboutSection, "Label", buildLine())
 element(AboutSection, "Paragraph", {
 	Title = "Reading the dump",
-	Content = "The dump writes a report and a live log under frontlines/dumps. Start at RUN HEALTH, then EXECUTOR / AGENT, SHOT AUDIT and AIM TIMELINE. Team colours need a signature: press Use my signature, or set _G.FRONTLINES_ESP_ALL_ENEMIES = true.",
+	Content = "The dump writes a report and a live log under frontlines/dumps. Read FINAL VERDICT first: it says which click method fires the gun, which feature labels a teammate, the shoot remote it found and the part to aim at. Then RUN HEALTH and EXECUTOR / AGENT. If Run dumper says nothing, it now prints the reason in the console and in a notification.",
 })
 
 -- Open on our first page, never on an empty one.

@@ -121,6 +121,11 @@
 	  _G.FRONTLINES_DEEP_GC_MAX = 40000   -- max heap objects inspected
 ]]--
 
+-- Printed before anything else: if the executor never shows this line, the
+-- script did not compile there, and the loader (frontlines_dump_load.lua) is
+-- the tool that reports the compile error.
+print("[Frontlines Dump] v4.0 start: building the panel, this takes a moment")
+
 if _G.FrontlinesDeepDump and _G.FrontlinesDeepDump.Stop then
 	pcall(_G.FrontlinesDeepDump.Stop)
 end
