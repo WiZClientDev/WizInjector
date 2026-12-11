@@ -5682,9 +5682,30 @@ REPORT.DEEPER = (function()
 
 	-- ---------------------------------------------------------------- collect
 
+	-- Rounds in this game end fast (two real runs collected 0 bodies because
+	-- the soldiers were gone by the old 60% mark). Collect while the bodies are
+	-- there, and re-collect later if that first pass found none.
+	local function soldierCount()
+		local count = 0
+		local ok, children = pcall(function() return workspace:GetChildren() end)
+		if not ok or type(children) ~= "table" then return 0 end
+		for _, model in ipairs(children) do
+			local okName, name = pcall(function() return model.Name end)
+			local lower = string.lower(tostring(name or ""))
+			if string.find(lower, "soldier", 1, true)
+				and not string.find(lower, "ragdoll", 1, true)
+				and not string.find(lower, "corpse", 1, true)
+				and not string.find(lower, "dead", 1, true) then
+				count = count + 1
+			end
+		end
+		return count
+	end
+
 	local function apiCollect()
-		if state.collected then return end
+		if state.collected and not state.retry then return end
 		state.collected = true
+		state.retry = false
 		state.collectedAt = nowElapsed()
 		local started = os.clock()
 		pcall(apiCollectTools)
@@ -5696,11 +5717,17 @@ REPORT.DEEPER = (function()
 		for _ in pairs(state.markerNames) do markers = markers + 1 end
 		live(string.format("DEEPER at %.1fs: tools=%d bodies=%d markers=%d rules=%d remotes=%d (%.0f ms)",
 			state.collectedAt, #state.tools, #state.rows, markers, #state.rules, #state.remoteRows, state.ms))
+		-- Nothing captured means the pass ran between rounds: keep the door open
+		-- so the next second with bodies present collects for real.
+		if #state.rows == 0 then state.retry = true end
 	end
 
 	local function apiWantCollect(second)
-		if state.collected then return false end
 		if _G.FRONTLINES_DUMP_DEEPER == false then return false end
+		if state.collected and not state.retry then return false end
+		-- A living match outranks the clock: bodies on screen now are worth more
+		-- than bodies that may be gone at 60% of the window.
+		if soldierCount() >= 2 then return true end
 		return second >= math.max(6, math.floor(DURATION * 0.6))
 	end
 
