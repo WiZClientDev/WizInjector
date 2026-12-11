@@ -130,14 +130,26 @@ if _G.FrontlinesDeepDump and _G.FrontlinesDeepDump.Stop then
 	pcall(_G.FrontlinesDeepDump.Stop)
 end
 
--- A previous run may have left its panel behind.
-for _, containerName in ipairs({ "CoreGui", "PlayerGui" }) do
-	pcall(function()
-		local container = containerName == "CoreGui" and game:GetService("CoreGui") or LocalPlayer:FindFirstChild("PlayerGui")
-		local old = container and container:FindFirstChild("FrontlinesDumpNotice")
+-- A previous run may have left its panel behind. The old test read the
+-- LocalPlayer global here, which is nil this early: the PlayerGui copy survived
+-- every second run. Look in gethui first (where the panel prefers to live), then
+-- CoreGui, then PlayerGui through Players.
+pcall(function()
+	local parents = {}
+	local okHui, hui = pcall(function() return gethui and gethui() end)
+	if okHui and hui then parents[#parents + 1] = hui end
+	local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+	if okCore and core then parents[#parents + 1] = core end
+	local okPlayer, player = pcall(function() return game:GetService("Players").LocalPlayer end)
+	if okPlayer and player then
+		local gui = player:FindFirstChild("PlayerGui")
+		if gui then parents[#parents + 1] = gui end
+	end
+	for _, parent in ipairs(parents) do
+		local old = parent:FindFirstChild("FrontlinesDumpNotice")
 		if old then old:Destroy() end
-	end)
-end
+	end
+end)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -633,7 +645,7 @@ local function bufferHex(value, limit)
 	local bytes = {}
 	for index = 0, math.min(length, limit) - 1 do
 		local okByte, byte = pcall(buffer.readu8, value, index)
-		bytes[#bytes + 1] = okByte and string.format("%02x", byte) or "??"
+		bytes[#bytes + 1] = okByte and string.format("%02x", math.floor(tonumber(byte) or 0) % 256) or "??"
 	end
 	return string.format("buffer[%d](%s%s)", length, table.concat(bytes, " "), length > limit and " ..." or "")
 end
@@ -6875,7 +6887,9 @@ function visuals.bodySig(model)
 	local joined = table.concat(marks, "|")
 	local hash = 0
 	for index = 1, #joined do hash = (hash * 31 + string.byte(joined, index)) % 4294967296 end
-	return string.format("%08x", hash)
+	-- 31-bit, not 32: some Lua builds carry 32-bit integers and refuse %x above
+	-- 2147483647, which killed the whole team block in the test harness.
+	return string.format("%08x", math.floor(hash) % 2147483648)
 end
 
 -- A clean two-way split of the appearance signatures is a team split: it needs
@@ -7204,7 +7218,8 @@ function visuals.soldierBodies()
 				local joined = table.concat(names, ",")
 				local hash = 0
 				for index = 1, #joined do hash = (hash * 31 + string.byte(joined, index)) % 4294967296 end
-				entry.sig = string.format("%08x", hash)
+				-- math.floor + 31-bit mask: one bad format here killed the whole block.
+				entry.sig = string.format("%08x", math.floor(hash) % 2147483648)
 			end
 			-- Read once per model: the marker does not move between frames.
 			entry.gui = visuals.bodyGui(model)
