@@ -5145,11 +5145,45 @@ REPORT.DEEPER = (function()
 		return table.concat(parts, ",")
 	end
 
+	-- This game never creates a Tool: the gun lives in its own HUD and a shot
+	-- shows as a one-shot gun sound starting. Without hooks these sounds are the
+	-- only proof a click fired, so the sound list is read once and then polled.
+	local function soundNodes()
+		if state.sounds then return state.sounds end
+		local list = {}
+		local okAll, all = pcall(function() return workspace:GetDescendants() end)
+		if okAll and type(all) == "table" then
+			for _, node in ipairs(all) do
+				local okKind, isSound = pcall(function() return node.ClassName == "Sound" end)
+				if okKind and isSound then
+					local okName, name = pcall(function() return node.Name end)
+					local lower = string.lower(tostring(name or ""))
+					if string.find(lower, "initial", 1, true) or string.find(lower, "fire", 1, true)
+						or string.find(lower, "shoot", 1, true) or string.find(lower, "bolt", 1, true) then
+						list[#list + 1] = node
+					end
+				end
+			end
+		end
+		state.sounds = list
+		return list
+	end
+
+	local function noiseSnapshot()
+		local count = 0
+		for _, sound in ipairs(soundNodes()) do
+			local ok, playing = pcall(function() return sound.IsPlaying end)
+			if ok and playing then count = count + 1 end
+		end
+		return tostring(count)
+	end
+
 	local function measure()
 		return {
 			act = toolActivations or 0, click = clickTotal or 0,
 			call = callTotal or 0, fire = fireServerCalls or 0,
 			ammo = ammoSnapshot(),
+			noise = noiseSnapshot(),
 		}
 	end
 
@@ -5166,17 +5200,19 @@ REPORT.DEEPER = (function()
 			call = (after.call or 0) - (before.call or 0),
 			fire = (after.fire or 0) - (before.fire or 0),
 			ammo = after.ammo ~= before.ammo and (tostring(before.ammo) .. " -> " .. tostring(after.ammo)) or nil,
+			noise = after.noise ~= before.noise and (tostring(before.noise) .. " -> " .. tostring(after.noise)) or nil,
 			beforeAmmo = before.ammo,
 		}
-		-- Tool.Activated is the game's own "the weapon was used" signal, and an
-		-- ammo change is the client showing the shot. A bare outgoing call is
-		-- only a hint: keepalives move it too.
-		row.worked = (row.act > 0) or (row.ammo ~= nil)
+		-- Tool.Activated is the game's own "the weapon was used" signal, an ammo
+		-- change is the client showing the shot, and a gun sound starting is the
+		-- proof this game gives when there is no Tool at all. A bare outgoing
+		-- call is only a hint: keepalives move it too.
+		row.worked = (row.act > 0) or (row.ammo ~= nil) or (row.noise ~= nil)
 		row.hint = (not row.worked) and (row.call > 0 or row.fire > 0) or false
 		state.clickRows[#state.clickRows + 1] = row
 		if row.worked and not state.clickWorked then state.clickWorked = label end
-		live(string.format("CLICK TEST %s -> %s (act=%d calls=%d ammo=%s)",
-			label, row.worked and "FIRED" or "no shot", row.act, row.call, tostring(row.ammo)))
+		live(string.format("CLICK TEST %s -> %s (act=%d calls=%d ammo=%s noise=%s)",
+			label, row.worked and "FIRED" or "no shot", row.act, row.call, tostring(row.ammo), tostring(row.noise)))
 		return row.worked
 	end
 
@@ -5188,14 +5224,13 @@ REPORT.DEEPER = (function()
 			return
 		end
 		if not localAlive() then return end
+		-- This game has no Tool class: the gun is drawn by the client, so waiting
+		-- for a Tool meant this test never ran in any real match. Run it on the
+		-- bare click and read the shot from the gun sounds instead.
 		local tool = equippedTool()
-		if not tool then
-			state.clickNote = "waiting for a Tool in the character (hold the gun)"
-			return
-		end
 		state.clickRan = true
 		state.clickAt = nowElapsed()
-		state.clickTool = tostring(field(tool, "Name") or "?")
+		state.clickTool = tool and tostring(field(tool, "Name") or "?") or "none (no Tool class in this game)"
 		local camera = workspace.CurrentCamera
 		local viewport = camera and field(camera, "ViewportSize")
 		local x = viewport and math.floor((viewport.X or 800) / 2) or 400
@@ -5230,9 +5265,11 @@ REPORT.DEEPER = (function()
 				virtualUser:Button1Up(Vector2.new(x, y))
 			end }
 		end
-		methods[#methods + 1] = { "Tool:Activate()", function()
-			pcall(function() tool:Activate() end)
-		end }
+		if tool then
+			methods[#methods + 1] = { "Tool:Activate()", function()
+				pcall(function() tool:Activate() end)
+			end }
+		end
 		live("CLICK TEST start: it fires the gun on purpose, once per method")
 		for _, method in ipairs(methods) do
 			if not localAlive() then
@@ -5706,6 +5743,8 @@ REPORT.DEEPER = (function()
 		if state.collected and not state.retry then return end
 		state.collected = true
 		state.retry = false
+		-- Marker counts are per pass: without this they inflate on a retry.
+		state.markerNames = {}
 		state.collectedAt = nowElapsed()
 		local started = os.clock()
 		pcall(apiCollectTools)
@@ -5718,13 +5757,23 @@ REPORT.DEEPER = (function()
 		live(string.format("DEEPER at %.1fs: tools=%d bodies=%d markers=%d rules=%d remotes=%d (%.0f ms)",
 			state.collectedAt, #state.tools, #state.rows, markers, #state.rules, #state.remoteRows, state.ms))
 		-- Nothing captured means the pass ran between rounds: keep the door open
-		-- so the next second with bodies present collects for real.
-		if #state.rows == 0 then state.retry = true end
+		-- so the next second with bodies present collects for real. Capped, so an
+		-- empty run cannot re-run the whole block every second.
+		if #state.rows == 0 then
+			state.retry = true
+			state.retries = (state.retries or 0) + 1
+		end
 	end
 
 	local function apiWantCollect(second)
 		if _G.FRONTLINES_DUMP_DEEPER == false then return false end
 		if state.collected and not state.retry then return false end
+		if state.retry then
+			-- Two extra passes at most, 8s apart: a full collect per second for the
+			-- rest of an empty run is a freeze, not a retry.
+			if (state.retries or 0) > 2 then return false end
+			if second - math.floor(state.collectedAt or 0) < 8 then return false end
+		end
 		-- A living match outranks the clock: bodies on screen now are worth more
 		-- than bodies that may be gone at 60% of the window.
 		if soldierCount() >= 2 then return true end
@@ -5746,7 +5795,8 @@ REPORT.DEEPER = (function()
 			state.clickRan and "yes" or "no", tostring(state.clickTool or "?"),
 			state.clickWorked or "nothing fired", tostring(state.clickNote or "-"))
 		if #state.clickRows == 0 then
-			lines[#lines + 1] = "no method was tried. Hold the gun and keep the run going: the test waits for a Tool."
+			lines[#lines + 1] = "no method was tried: the character was dead or the panel never reached the test window (3-15s)"
+			lines[#lines + 1] = "this game has no Tool class: the test now fires a bare click and reads the gun sound as proof"
 			return lines
 		end
 		lines[#lines + 1] = string.format("test started at %s  (methods are tried in order until one fires)", when)
@@ -5771,7 +5821,7 @@ REPORT.DEEPER = (function()
 		local lines = {}
 		if #state.tools == 0 then
 			lines[#lines + 1] = "no Tool found in the character, the Backpack or StarterPack at collect time"
-			lines[#lines + 1] = "hold the gun for the whole run: the anatomy is read once, at 60% of the dump"
+			lines[#lines + 1] = "no Tool exists in every game: this one keeps the gun in its HUD, so the anatomy is empty by design"
 			return lines
 		end
 		local equipped = equippedTool()
