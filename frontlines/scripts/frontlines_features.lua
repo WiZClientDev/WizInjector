@@ -10,8 +10,8 @@
 	  BURST     ten clicks 50 ms apart, and the magazine after each
 	  MOVE      W-key walk, a CFrame write, a WalkSpeed write
 	  CAMERA    a forced look, held by a render step, and its error
-	  CODE      the client's own systems decompiled and saved, and the lines
-	            that hold the fire rate, spread, recoil and movement
+	  CODE      every client Actor script decompiled and saved (about 70 s),
+	            the whole tree searched, and the writable config counted
 
 	It does not deploy, does not hook a metamethod and restores every value it
 	changes. It writes frontlines/features_<stamp>.txt and prints the same text.
@@ -242,6 +242,7 @@ local hunt = {
 local found = {}
 for index = 1, #hunt do found[index] = {} end
 local saved, bytes, skipped = 0, 0, 0
+local used = {}
 local FILE_CAP, BYTE_CAP = 300, 5 * 1024 * 1024
 if Actor then
 	pcall(function() makefolder("frontlines") end)
@@ -252,7 +253,16 @@ if Actor then
 			local ok, source = pcall(decompile, node)
 			if ok and type(source) == "string" and #source > 40 then
 				local after = node:GetFullName():gsub("^.*frontlines_client_actor%.?", "")
-				local name = after:gsub("[^%w]+", "_")
+				-- Two scripts can share a path after sanitising (dots and slashes
+				-- both become _), so a repeat gets a counter instead of silently
+				-- overwriting the earlier file.
+				local base = after:gsub("[^%w]+", "_")
+				local name, suffix = base, 1
+				while used[name] do
+					suffix = suffix + 1
+					name = base .. "_" .. suffix
+				end
+				used[name] = true
 				local okWrite = pcall(function() writefile(srcFolder .. "/" .. name .. ".lua", source) end)
 				if okWrite then
 					saved = saved + 1
@@ -287,7 +297,12 @@ if Actor then
 		end
 	end
 end
-add("  saved=%d bytes=%d skipped=%d folder=%s", saved, bytes, skipped, srcFolder)
+local onDisk = -1
+if type(listfiles) == "function" then
+	local okList, files = pcall(listfiles, srcFolder)
+	if okList and type(files) == "table" then onDisk = #files end
+end
+add("  saved=%d bytes=%d skipped=%d ondisk=%d folder=%s", saved, bytes, skipped, onDisk, srcFolder)
 for index, entry in ipairs(hunt) do
 	add("  SEARCH %s hits=%d", entry.key, #found[index])
 	for _, line in ipairs(found[index]) do add("    %s", line) end

@@ -605,13 +605,13 @@ local function applyGunKnobs()
 end
 
 -- The Actor keeps its live tables in its own VM, but the values those tables
--- are built from sit in ReplicatedStorage as ordinary Value objects. The 00:18
--- dump found 18 guns, 11 spread nodes and 12 recoil nodes, and a write test on
--- the live game changed hipfire_spread (0.9 to 1.9), rpm (900 to 901) and a
--- recoil vector (0.95 to 0) with no error. SoldierMovement.jump.max_height is
--- read on every jump, so the high jump takes effect at once. Spread and recoil
--- are copied into the equipment descriptor when a gun is equipped, so those
--- two take effect on the next equip or match start. Every value is restored.
+-- are built from sit in ReplicatedStorage as ordinary Value objects. The 00:24
+-- dump found 18 guns, 49 spread values and 165 recoil values, and a write test
+-- on the live game changed hipfire_spread (0.125 to 0) and a recoil vector
+-- (0.95 to 0) with no error; the value stayed at 0 through a 4 s hold. A 5 s
+-- pass re-applies them, which only guards against a match start that rebuilds
+-- the tree. SoldierMovement.jump.max_height is read on every jump, so the high
+-- jump takes effect at once. Every value is restored.
 local cfgWatch = { saved = {}, jump = nil }
 local function configApply()
 	local cfg = game:GetService("ReplicatedStorage"):FindFirstChild("FrontlinesConfigurations")
@@ -624,7 +624,7 @@ local function configApply()
 			if holder == "spread_parameters" and node:IsA("NumberValue") then
 				if wantSpread then
 					if cfgWatch.saved[node] == nil then cfgWatch.saved[node] = node.Value end
-					if node.Value ~= 0 then node.Value = 0 end
+					if node.Value ~= 0 then pcall(function() node.Value = 0 end) end
 				elseif cfgWatch.saved[node] ~= nil then
 					pcall(function() node.Value = cfgWatch.saved[node] end)
 					cfgWatch.saved[node] = nil
@@ -632,7 +632,7 @@ local function configApply()
 			elseif holder == "recoil_params" and node:IsA("Vector3Value") then
 				if wantRecoil then
 					if cfgWatch.saved[node] == nil then cfgWatch.saved[node] = node.Value end
-					if node.Value ~= ZERO then node.Value = ZERO end
+					if node.Value ~= ZERO then pcall(function() node.Value = ZERO end) end
 				elseif cfgWatch.saved[node] ~= nil then
 					pcall(function() node.Value = cfgWatch.saved[node] end)
 					cfgWatch.saved[node] = nil
@@ -647,13 +647,19 @@ local function configApply()
 		if CFG.highJump then
 			if cfgWatch.jump == nil then cfgWatch.jump = height.Value end
 			local want = clamp(tonumber(CFG.jumpHeight) or 120, 20, 1000)
-			if height.Value ~= want then height.Value = want end
+			if height.Value ~= want then pcall(function() height.Value = want end) end
 		elseif cfgWatch.jump ~= nil then
 			pcall(function() height.Value = cfgWatch.jump end)
 			cfgWatch.jump = nil
 		end
 	end
+	-- A match start can destroy and rebuild these nodes; drop the dead keys so
+	-- the saved table does not hold Instances for the rest of the session.
+	for inst in pairs(cfgWatch.saved) do
+		if inst.Parent == nil then cfgWatch.saved[inst] = nil end
+	end
 end
+local cfgAt = 0
 
 -- Appearance signature: shirt/pants texture plus the accessory set. Read once
 -- per body and cached; the join takes one pass over 26 parts.
@@ -1470,9 +1476,9 @@ local function stopDump()
 	notify("Dump", "No dump is running", "Warning")
 end
 
--- The feature probe is short (about 8 s) and writes its own report. It is the
--- quick way to re-answer the ammo labels, marker names, click fire, movement
--- and camera after a game update, without the full dump.
+-- The feature probe writes its own report. It answers the ammo labels, marker
+-- names, click fire, movement and camera, then decompiles the whole client
+-- Actor; the code pass makes it about 70 s. It needs no match.
 local FEATURE_URLS = {
 	"https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/frontlines/scripts/frontlines_features.lua",
 	"https://cdn.jsdelivr.net/gh/WiZClientDev/WizInjector@main/frontlines/scripts/frontlines_features.lua",
@@ -1600,9 +1606,12 @@ local function frame(dt)
 	if statusAt >= 1 and refreshStatus then
 		statusAt = 0
 		pcall(refreshStatus)
-		-- Config values are cheap to re-apply, and a match start can re-replicate
-		-- them; one pass per second keeps them at the chosen values.
-		pcall(configApply)
+		-- A match start can rebuild the config tree; a 5 s pass keeps the knobs
+		-- on without walking every gun once a second.
+		if os.clock() - (cfgAt or 0) >= 5 then
+			cfgAt = os.clock()
+			pcall(configApply)
+		end
 	end
 	lastESP = lastESP + (dt or 0)
 	if lastESP >= 0.25 then
@@ -2059,7 +2068,7 @@ element(DumpSection, "Button", {
 })
 element(DumpSection, "Button", {
 	Title = "Feature probe",
-	Desc = "Ammo, markers, click fire, movement, camera and the client's own code in about 9 s",
+	Desc = "Ammo, markers, click fire, movement, camera and every client script (about 70 s)",
 	Callback = function() pcall(runFeatureProbe) end,
 })
 element(DumpSection, "Button", {
@@ -2214,6 +2223,6 @@ end)
 
 runAgent()
 applyGunKnobs()
-configApply()
+pcall(configApply)
 notify("Frontlines", "Hub loaded. Right Shift toggles the menu.", "Success")
 print("[frontlines] hub loaded - RightShift menu, hold RMB aim, Delete unload")
