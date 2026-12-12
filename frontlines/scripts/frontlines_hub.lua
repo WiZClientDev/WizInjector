@@ -486,6 +486,14 @@ end
 
 workspace:SetAttribute("FL_AIMSTATE", tostring(installSilent()))
 publish()
+-- The game's spread step recomputes fpv_sol_spread.spread at 60 Hz, and recoil
+-- writes attitude_delta on every shot. A 0.25 s write loses both races, so the
+-- gun knobs are written once per frame instead.
+pcall(function()
+	game:GetService("RunService").Heartbeat:Connect(function()
+		pcall(gunMods)
+	end)
+end)
 task.spawn(function()
 	while true do
 		pcall(function()
@@ -784,6 +792,10 @@ local function boxCorners(model)
 	end
 	if not seen then return nil end
 	if maxX - minX < 2 or maxY - minY < 2 then return nil end
+	-- A body the camera sits inside projects its corners to opposite sides of
+	-- the screen; that box covers the whole view and helps nobody.
+	local vp = camera.ViewportSize
+	if vp and (maxX - minX > vp.X * 1.5 or maxY - minY > vp.Y * 1.5) then return nil end
 	return minX, minY, maxX, maxY
 end
 local function drawEntry(model, colour)
@@ -1495,8 +1507,15 @@ local function rapidTick()
 	local camera = Camera or Workspace.CurrentCamera
 	local vp = camera and camera.ViewportSize
 	if not vp then return end
+	-- mouse1click takes no position in Solara. The game fires on the button
+	-- press wherever the cursor is (the 23:29 probe fired with the cursor in
+	-- the top-left corner), so the plain call is the proven form.
 	if type(mouse1click) == "function" then
-		pcall(mouse1click, vp.X / 2, vp.Y / 2)
+		pcall(mouse1click)
+	elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+		pcall(mouse1press)
+		task.wait(0.01)
+		pcall(mouse1release)
 	else
 		local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
 		if okVim and vim then
@@ -1955,7 +1974,7 @@ element(DumpSection, "Button", {
 })
 element(DumpSection, "Button", {
 	Title = "Feature probe",
-	Desc = "Ammo labels, marker names, click fire test, movement and camera in about 8 s",
+	Desc = "Ammo, markers, click fire, movement, camera and the client's own code in about 9 s",
 	Callback = function() pcall(runFeatureProbe) end,
 })
 element(DumpSection, "Button", {

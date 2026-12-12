@@ -10,6 +10,8 @@
 	  BURST     ten clicks 50 ms apart, and the magazine after each
 	  MOVE      W-key walk, a CFrame write, a WalkSpeed write
 	  CAMERA    a forced look, held by a render step, and its error
+	  CODE      the client's own systems decompiled and saved, and the lines
+	            that hold the fire rate, spread, recoil and movement
 
 	It does not deploy, does not hook a metamethod and restores every value it
 	changes. It writes frontlines/features_<stamp>.txt and prints the same text.
@@ -17,7 +19,7 @@
 	CAMERA with what is available.
 ]]--
 
-local BUILD = "frontlines features v1.0"
+local BUILD = "frontlines features v1.1"
 local out = {}
 local function add(fmt, ...)
 	local ok, line = pcall(string.format, fmt, ...)
@@ -216,6 +218,76 @@ pcall(function() RunService:UnbindFromRenderStep("FL_FEATURE_CAM") end)
 task.wait(0.4)
 local after = math.deg(math.acos(math.clamp(cam.CFrame.LookVector:Dot(goal.LookVector), -1, 1)))
 add(" CAMERA bind=%s held_error=%.1f after_error=%.1f type=%s", tostring(okBind), held, after, tostring(cam.CameraType))
+
+-- -------------------------------------------------------------------- code
+-- The game's own systems are readable with decompile, and that answers the
+-- questions the feature list cannot: where the fire rate, the spread and the
+-- recoil live, and which table moves the soldier. Save the sources next to the
+-- report so the answer can be re-checked after a game update.
+add("")
+add("CODE client systems")
+local Actor = lp.PlayerScripts:FindFirstChild("frontlines_client_actor")
+local wanted = {
+	"systems.control.fpv_sol_control",
+	"systems.combat",
+	"systems.cli_state",
+	"systems.aim_assist",
+	"systems.soldier.soldier_movement",
+	"systems.soldier.soldier_state",
+	"systems.soldier.soldier_camera",
+	"systems.soldier.fpv_soldier.core.fpv_sol_firearm_bullet",
+	"systems.soldier.fpv_soldier.core.fpv_sol_firearm_spread",
+	"systems.soldier.fpv_soldier.animation.procedural.fpv_sol_recoil_anim",
+	"systems.soldier.tpv_soldier.tpv_sol_state",
+	"systems.general.core.bullet_core",
+}
+local srcFolder = "frontlines/src_" .. stamp
+local words = { "spread", "recoil", "rpm", "fireserver", "attitude", "velocity", "jumpspeed" }
+local saved = 0
+if Actor then
+	pcall(function() makefolder("frontlines") end)
+	pcall(function() makefolder(srcFolder) end)
+	for _, node in ipairs(Actor:GetDescendants()) do
+		if node:IsA("ModuleScript") or node:IsA("LocalScript") or node:IsA("Script") then
+			local after = node:GetFullName():gsub("^.*frontlines_client_actor%.?", "")
+			local low = string.lower(after):gsub("%s", "")
+			local match = false
+			for _, tail in ipairs(wanted) do
+				if low == string.lower(tail) or low:sub(-#tail) == string.lower(tail) then match = true break end
+			end
+			if match then
+				local ok, source = pcall(decompile, node)
+				if ok and type(source) == "string" and #source > 200 then
+					local name = after:gsub("[^%w]+", "_")
+					pcall(function() writefile(srcFolder .. "/" .. name .. ".lua", source) end)
+					saved = saved + 1
+					add("  SAVED %s %d bytes", name, #source)
+					local hits = 0
+					for line in string.gmatch(source, "[^\n]+") do
+						local lower = string.lower(line)
+						for _, word in ipairs(words) do
+							if string.find(lower, word, 1, true) then
+								hits = hits + 1
+								add("    %s", (line:gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 170))
+								break
+							end
+						end
+						if hits >= 6 then break end
+					end
+				end
+			end
+		end
+	end
+end
+add("  saved=%d folder=%s", saved, srcFolder)
+add("  FACTS fire rate: globals.fpv_sol_equipment.curr_equipment.fire_params.rpm")
+add("  FACTS spread: globals.fpv_sol_spread.spread, read at bullet spawn")
+add("  FACTS recoil: globals.fpv_sol_recoil, filled from each gun's recoil_params")
+add("  FACTS movement: globals.fpv_sol_movement in soldier_movement")
+add("  FACTS these are plain tables in the Actor VM: getscriptclosure returns a")
+add("        loadstring copy and debug.getupvalue is absent, so a non-Actor")
+add("        executor cannot write them. That is why Fly, No spread and No recoil")
+add("        need an executor with run_on_actor.")
 
 add("")
 add("DONE %s", BUILD)

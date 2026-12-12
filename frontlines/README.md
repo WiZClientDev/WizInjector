@@ -59,14 +59,28 @@ real game:
 - **The executor has Drawing**, so the box and snap line can be drawn in screen
   space. The toggles are there; I did not capture a screenshot of them, so check
   them in a match. The Highlight and the tag work without Drawing.
+- **The client's own code is readable.** `decompile` returns the systems under
+  `frontlines_client_actor`. The fire rate is
+  `globals.fpv_sol_equipment.curr_equipment.fire_params.rpm`
+  (`systems.control.fpv_sol_control`, AUTO mode: each shot waits
+  `60 / rpm` seconds). Spread is `globals.fpv_sol_spread.spread`, read at bullet
+  spawn (`fpv_sol_firearm_bullet`). Recoil is `globals.fpv_sol_recoil`, filled
+  from each gun's `recoil_params` (`fpv_sol_recoil_anim`). Movement is
+  `globals.fpv_sol_movement` (`soldier_movement`). These are plain tables in the
+  Actor's VM: `debug.getupvalue` is absent and `getscriptclosure` returns a
+  `loadstring` copy, so an executor without `run_on_actor` cannot write them.
+  That is the proof behind the Fly, No spread and No recoil labels.
 - **The library had one bug.** `TweenInfo.new` received a bad easing value and
   the window build stopped after an empty frame: five windows, zero tabs. Now
   `Util.TweenRaw` checks both enum slots and falls back, and the hub reads
   `scripts/Voodoo.lua` first when the executor has a local copy.
 
-`scripts/frontlines_features.lua` is the short probe (about 8 s) behind those
-numbers. `Feature probe` in the menu runs it and writes
-`frontlines/features_<timestamp>.txt`; run it again after a game update.
+`scripts/frontlines_features.lua` is the short probe behind those numbers.
+`Feature probe` in the menu runs it and writes
+`frontlines/features_<timestamp>.txt`; run it again after a game update. Its
+last section decompiles the client's systems and saves them under
+`frontlines/src_<timestamp>/`, with the fire-rate, spread, recoil and movement
+lines printed next to the report.
 
 The ESP follows what the dumps proved: `Player.Character` is a 1x1x1 stub, so
 the boxes go on the `soldier_model` bodies. Three team sources, strongest
