@@ -19,7 +19,7 @@
 	CAMERA with what is available.
 ]]--
 
-local BUILD = "frontlines features v1.1"
+local BUILD = "frontlines features v1.2"
 local out = {}
 local function add(fmt, ...)
 	local ok, line = pcall(string.format, fmt, ...)
@@ -220,74 +220,117 @@ local after = math.deg(math.acos(math.clamp(cam.CFrame.LookVector:Dot(goal.LookV
 add(" CAMERA bind=%s held_error=%.1f after_error=%.1f type=%s", tostring(okBind), held, after, tostring(cam.CameraType))
 
 -- -------------------------------------------------------------------- code
--- The game's own systems are readable with decompile, and that answers the
--- questions the feature list cannot: where the fire rate, the spread and the
--- recoil live, and which table moves the soldier. Save the sources next to the
--- report so the answer can be re-checked after a game update.
+-- Decompile the whole client Actor: every system it runs, saved next to the
+-- report. Decompile only reads; nothing here runs game code.
 add("")
-add("CODE client systems")
+add("CODE client systems (full)")
 local Actor = lp.PlayerScripts:FindFirstChild("frontlines_client_actor")
-local wanted = {
-	"systems.control.fpv_sol_control",
-	"systems.combat",
-	"systems.cli_state",
-	"systems.aim_assist",
-	"systems.soldier.soldier_movement",
-	"systems.soldier.soldier_state",
-	"systems.soldier.soldier_camera",
-	"systems.soldier.fpv_soldier.core.fpv_sol_firearm_bullet",
-	"systems.soldier.fpv_soldier.core.fpv_sol_firearm_spread",
-	"systems.soldier.fpv_soldier.animation.procedural.fpv_sol_recoil_anim",
-	"systems.soldier.tpv_soldier.tpv_sol_state",
-	"systems.general.core.bullet_core",
-}
 local srcFolder = "frontlines/src_" .. stamp
-local words = { "spread", "recoil", "rpm", "fireserver", "attitude", "velocity", "jumpspeed" }
-local saved = 0
+local covers = { "fpv_sol_control", "soldier_movement", "soldier_state", "soldier_camera",
+	"fpv_sol_firearm_bullet", "fpv_sol_firearm_spread", "fpv_sol_recoil_anim", "fpv_sol_state",
+	"combat", "cli_state", "aim_assist", "bullet_core" }
+local hunt = {
+	{ key = "FireServer", words = { "fireserver" } },
+	{ key = "InvokeServer", words = { "invokeserver" } },
+	{ key = "SetNetworkOwner", words = { "setnetworkowner" } },
+	{ key = "AssemblyLinearVelocity", words = { "assemblylinearvelocity" } },
+	{ key = "BodyVelocity/VectorForce", words = { "bodyvelocity", "vectorforce" } },
+	{ key = "WalkSpeed", words = { "walkspeed" } },
+	{ key = "Server net movement", words = { "net_sol_movement", "set_net_sol_movement_targets" } },
+	{ key = "Camera write", words = { "currentcamera.cframe" } },
+}
+local found = {}
+for index = 1, #hunt do found[index] = {} end
+local saved, bytes, skipped = 0, 0, 0
+local FILE_CAP, BYTE_CAP = 300, 5 * 1024 * 1024
 if Actor then
 	pcall(function() makefolder("frontlines") end)
 	pcall(function() makefolder(srcFolder) end)
 	for _, node in ipairs(Actor:GetDescendants()) do
-		if node:IsA("ModuleScript") or node:IsA("LocalScript") or node:IsA("Script") then
-			local after = node:GetFullName():gsub("^.*frontlines_client_actor%.?", "")
-			local low = string.lower(after):gsub("%s", "")
-			local match = false
-			for _, tail in ipairs(wanted) do
-				if low == string.lower(tail) or low:sub(-#tail) == string.lower(tail) then match = true break end
-			end
-			if match then
-				local ok, source = pcall(decompile, node)
-				if ok and type(source) == "string" and #source > 200 then
-					local name = after:gsub("[^%w]+", "_")
-					pcall(function() writefile(srcFolder .. "/" .. name .. ".lua", source) end)
+		local isScript = node:IsA("ModuleScript") or node:IsA("LocalScript") or node:IsA("Script")
+		if isScript and saved < FILE_CAP and bytes < BYTE_CAP then
+			local ok, source = pcall(decompile, node)
+			if ok and type(source) == "string" and #source > 40 then
+				local after = node:GetFullName():gsub("^.*frontlines_client_actor%.?", "")
+				local name = after:gsub("[^%w]+", "_")
+				local okWrite = pcall(function() writefile(srcFolder .. "/" .. name .. ".lua", source) end)
+				if okWrite then
 					saved = saved + 1
-					add("  SAVED %s %d bytes", name, #source)
-					local hits = 0
-					for line in string.gmatch(source, "[^\n]+") do
-						local lower = string.lower(line)
-						for _, word in ipairs(words) do
-							if string.find(lower, word, 1, true) then
-								hits = hits + 1
-								add("    %s", (line:gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 170))
-								break
+					bytes = bytes + #source
+					local lowerName = string.lower(after)
+					for _, cover in ipairs(covers) do
+						if string.find(lowerName, cover, 1, true) then
+							add("  SAVED %s %d bytes", name, #source)
+							break
+						end
+					end
+					local lower = string.lower(source)
+					for index, entry in ipairs(hunt) do
+						if #found[index] < 4 then
+							for _, word in ipairs(entry.words) do
+								local at = string.find(lower, word, 1, true)
+								if at then
+									local nl, cr = string.char(10), string.char(13)
+									local cut = lower:sub(1, at):match(".*()" .. nl) or 0
+									local line = source:sub(cut + 1):match("^[^" .. cr .. nl .. "]*") or ""
+									found[index][#found[index] + 1] = name .. ": "
+										.. (line:gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 160)
+									break
+								end
 							end
 						end
-						if hits >= 6 then break end
 					end
 				end
+			end
+		elseif isScript then
+			skipped = skipped + 1
+		end
+	end
+end
+add("  saved=%d bytes=%d skipped=%d folder=%s", saved, bytes, skipped, srcFolder)
+for index, entry in ipairs(hunt) do
+	add("  SEARCH %s hits=%d", entry.key, #found[index])
+	for _, line in ipairs(found[index]) do add("    %s", line) end
+end
+local cfgRoot = game:GetService("ReplicatedStorage"):FindFirstChild("FrontlinesConfigurations")
+local arsenalCfg = cfgRoot and cfgRoot:FindFirstChild("ArsenalData")
+local guns, spreadN, recoilN, rpmN = 0, 0, 0, 0
+if arsenalCfg then
+	for _, gun in ipairs(arsenalCfg:GetChildren()) do
+		guns = guns + 1
+		for _, node in ipairs(gun:GetDescendants()) do
+			local holder = node.Parent and node.Parent.Name or ""
+			if holder == "spread_parameters" and node:IsA("NumberValue") then
+				spreadN = spreadN + 1
+			elseif holder == "recoil_params" and node:IsA("Vector3Value") then
+				recoilN = recoilN + 1
+			elseif holder == "fire_params" and node.Name == "rpm" and node:IsA("NumberValue") then
+				rpmN = rpmN + 1
 			end
 		end
 	end
 end
-add("  saved=%d folder=%s", saved, srcFolder)
+local jumpCfg = cfgRoot and cfgRoot:FindFirstChild("SoldierMovement")
+jumpCfg = jumpCfg and jumpCfg:FindFirstChild("jump")
+local maxHeight = jumpCfg and jumpCfg:FindFirstChild("max_height")
+add("  CONFIG guns=%d spread=%d recoil=%d rpm=%d jump_max_height=%s", guns, spreadN, recoilN, rpmN,
+	tostring(maxHeight and maxHeight.Value))
 add("  FACTS fire rate: globals.fpv_sol_equipment.curr_equipment.fire_params.rpm")
 add("  FACTS spread: globals.fpv_sol_spread.spread, read at bullet spawn")
-add("  FACTS recoil: globals.fpv_sol_recoil, filled from each gun's recoil_params")
-add("  FACTS movement: globals.fpv_sol_movement in soldier_movement")
-add("  FACTS these are plain tables in the Actor VM: getscriptclosure returns a")
-add("        loadstring copy and debug.getupvalue is absent, so a non-Actor")
-add("        executor cannot write them. That is why Fly, No spread and No recoil")
-add("        need an executor with run_on_actor.")
+add("  FACTS recoil: globals.fpv_sol_recoil.attitude_delta, added to sol_attitudes")
+add("  FACTS movement: sol_positions interpolate toward SET_NET_SOL_MOVEMENT_TARGETS from the server")
+add("  FACTS camera: CurrentCamera.CFrame = camera_bone.TransformedWorldCFrame every frame")
+add("  FACTS bullets: muzzle attachment WorldCFrame; hits are client raycasts sent to the server")
+local function reach(name)
+	local ok, value = pcall(function() return rawget(getfenv(1), name) end)
+	if ok and value ~= nil then return "yes" end
+	ok, value = pcall(function() return rawget(_G, name) end)
+	return (ok and value ~= nil) and "yes" or "no"
+end
+local debugUpvalue = "no"
+if type(debug) == "table" and type(debug.getupvalue) == "function" then debugUpvalue = "yes" end
+add("  REACH run_on_actor=%s getsenv=%s getgc=%s debug.getupvalue=%s", reach("run_on_actor"),
+	reach("getsenv"), reach("getgc"), debugUpvalue)
 
 add("")
 add("DONE %s", BUILD)

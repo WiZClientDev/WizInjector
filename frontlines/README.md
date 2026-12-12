@@ -71,6 +71,15 @@ real game:
   Actor's VM: `debug.getupvalue` is absent and `getscriptclosure` returns a
   `loadstring` copy, so an executor without `run_on_actor` cannot write them.
   That is the proof behind the Fly, No spread and No recoil labels.
+- **The gun settings are ordinary Value objects, and they are writable.**
+  `ReplicatedStorage.FrontlinesConfigurations.ArsenalData` holds 18 guns with
+  spread, recoil and rpm values; a live write test changed `hipfire_spread` to
+  0 and a recoil vector to `0,0,0` with no error, and the menu holds them at 0
+  every second because the server resets them. `SoldierMovement.jump.max_height`
+  is read on every jump, so **High jump** works at once: the live test moved it
+  4 to 200 and back. Spread and recoil are copied into the equipment descriptor
+  when a gun is equipped, so **No spread** and **No recoil** land on the next
+  equip or match start, not on the shot in flight.
 - **The library had one bug.** `TweenInfo.new` received a bad easing value and
   the window build stopped after an empty frame: five windows, zero tabs. Now
   `Util.TweenRaw` checks both enum slots and falls back, and the hub reads
@@ -79,9 +88,11 @@ real game:
 `scripts/frontlines_features.lua` is the short probe behind those numbers.
 `Feature probe` in the menu runs it and writes
 `frontlines/features_<timestamp>.txt`; run it again after a game update. Its
-last section decompiles the client's systems and saves them under
-`frontlines/src_<timestamp>/`, with the fire-rate, spread, recoil and movement
-lines printed next to the report.
+last section decompiles **every** client Actor script - 281 files, 2.0 MB in the
+00:18 run - and saves them under `frontlines/src_<timestamp>/`, then searches
+that whole tree for remotes, `SetNetworkOwner`, movement writes, `WalkSpeed`
+and camera writes, and counts the writable gun config values. The report prints
+the fire-rate, spread, recoil and movement lines next to the search results.
 
 The ESP follows what the dumps proved: `Player.Character` is a 1x1x1 stub, so
 the boxes go on the `soldier_model` bodies. Three team sources, strongest

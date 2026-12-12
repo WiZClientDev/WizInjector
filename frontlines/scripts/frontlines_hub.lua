@@ -6,7 +6,8 @@
 	             2D box and snap line, and the name the game writes on its marker
 	  Aim      - camera aim that holds the view, silent aim when the executor can
 	             run code in the game's Actor, rapid fire, no spread, no recoil
-	  Movement - speed, bunnyhop, spin, freecam, fly (fly needs body control)
+	  Movement - speed, high jump, bunnyhop, spin, freecam, fly (fly needs body
+	             control; no spread and no recoil also write the gun config)
 	  Dump     - runs frontlines_dump.lua and the short feature probe
 
 	The interface is Voodoo 1.10.0 (this repo's voodoo/scripts/Voodoo.lua), and
@@ -16,9 +17,9 @@
 	method cannot leave an empty page behind.
 
 	Two facts from the dumps drive the design:
-	  1. 	Player.Character in this game is a StarterCharacter with a root and a
-	     Humanoid; the soldier you fight is a separate Workspace model. An ESP
-	     is a separate Workspace model called "soldier_model" (26 parts).
+	  1. Player.Character in this game is a StarterCharacter with a root and a
+	     Humanoid; the soldier you fight is a separate Workspace model called
+	     "soldier_model" (26 parts).
 	  2. Player.Team is nil, but the game's own client state has the real
 	     team numbers: globals.cli_teams[id] (0 = lobby, 1 and 2 = the two
 	     sides) with globals.cli_names[id] and cli_state.id. A body with a
@@ -145,8 +146,8 @@ local CFG = {
 	-- aim
 	aim = true,
 	silentAim = true,   -- rewrite the bullet at spawn instead of turning the view
-	noSpread = true,    -- the agent writes globals.fpv_sol_spread.spread = 0
-	noRecoil = true,    -- the agent zeroes globals.fpv_sol_recoil.attitude_delta
+	noSpread = true,    -- zero the gun config spread nodes; the agent also writes its table
+	noRecoil = true,    -- zero the gun config recoil nodes; the agent also writes its table
 	aimAngle = 18,        -- degrees from the crosshair
 	aimSmooth = 0.35,
 	aimPart = "Head",
@@ -163,6 +164,8 @@ local CFG = {
 	flySpeed = 90,
 	freecam = false,
 	freecamSpeed = 60,
+	highJump = false,
+	jumpHeight = 120,
 	speed = false,
 	speedValue = 55,
 	baseWalk = 16,
@@ -599,6 +602,57 @@ local function applyGunKnobs()
 		workspace:SetAttribute("FL_NORECOIL", CFG.noRecoil == true)
 		workspace:SetAttribute("FL_SILENT", CFG.silentAim == true)
 	end)
+end
+
+-- The Actor keeps its live tables in its own VM, but the values those tables
+-- are built from sit in ReplicatedStorage as ordinary Value objects. The 00:18
+-- dump found 18 guns, 11 spread nodes and 12 recoil nodes, and a write test on
+-- the live game changed hipfire_spread (0.9 to 1.9), rpm (900 to 901) and a
+-- recoil vector (0.95 to 0) with no error. SoldierMovement.jump.max_height is
+-- read on every jump, so the high jump takes effect at once. Spread and recoil
+-- are copied into the equipment descriptor when a gun is equipped, so those
+-- two take effect on the next equip or match start. Every value is restored.
+local cfgWatch = { saved = {}, jump = nil }
+local function configApply()
+	local cfg = game:GetService("ReplicatedStorage"):FindFirstChild("FrontlinesConfigurations")
+	if not cfg then return end
+	local arsenal = cfg:FindFirstChild("ArsenalData")
+	local wantSpread, wantRecoil = CFG.noSpread == true, CFG.noRecoil == true
+	if arsenal then
+		for _, node in ipairs(arsenal:GetDescendants()) do
+			local holder = node.Parent and node.Parent.Name or ""
+			if holder == "spread_parameters" and node:IsA("NumberValue") then
+				if wantSpread then
+					if cfgWatch.saved[node] == nil then cfgWatch.saved[node] = node.Value end
+					if node.Value ~= 0 then node.Value = 0 end
+				elseif cfgWatch.saved[node] ~= nil then
+					pcall(function() node.Value = cfgWatch.saved[node] end)
+					cfgWatch.saved[node] = nil
+				end
+			elseif holder == "recoil_params" and node:IsA("Vector3Value") then
+				if wantRecoil then
+					if cfgWatch.saved[node] == nil then cfgWatch.saved[node] = node.Value end
+					if node.Value ~= ZERO then node.Value = ZERO end
+				elseif cfgWatch.saved[node] ~= nil then
+					pcall(function() node.Value = cfgWatch.saved[node] end)
+					cfgWatch.saved[node] = nil
+				end
+			end
+		end
+	end
+	local jump = cfg:FindFirstChild("SoldierMovement")
+	jump = jump and jump:FindFirstChild("jump")
+	local height = jump and jump:FindFirstChild("max_height")
+	if height and height:IsA("NumberValue") then
+		if CFG.highJump then
+			if cfgWatch.jump == nil then cfgWatch.jump = height.Value end
+			local want = clamp(tonumber(CFG.jumpHeight) or 120, 20, 1000)
+			if height.Value ~= want then height.Value = want end
+		elseif cfgWatch.jump ~= nil then
+			pcall(function() height.Value = cfgWatch.jump end)
+			cfgWatch.jump = nil
+		end
+	end
 end
 
 -- Appearance signature: shirt/pants texture plus the accessory set. Read once
@@ -1546,6 +1600,9 @@ local function frame(dt)
 	if statusAt >= 1 and refreshStatus then
 		statusAt = 0
 		pcall(refreshStatus)
+		-- Config values are cheap to re-apply, and a match start can re-replicate
+		-- them; one pass per second keeps them at the chosen values.
+		pcall(configApply)
 	end
 	lastESP = lastESP + (dt or 0)
 	if lastESP >= 0.25 then
@@ -1748,21 +1805,23 @@ element(AimSection, "Toggle", {
 
 element(AimSection, "Toggle", {
 	Title = "No spread",
-	Desc = "Set the game's spread table to 0; needs the agent (About says if it is on)",
+	Desc = "Zero the gun config spread values and the live table when the agent runs",
 	Default = CFG.noSpread,
 	Callback = function(state)
 		CFG.noSpread = state
 		applyGunKnobs()
+		pcall(configApply)
 	end,
 })
 
 element(AimSection, "Toggle", {
 	Title = "No recoil",
-	Desc = "Zero the recoil table; needs the agent (About says if it is on)",
+	Desc = "Zero the gun config recoil values and the live table when the agent runs",
 	Default = CFG.noRecoil,
 	Callback = function(state)
 		CFG.noRecoil = state
 		applyGunKnobs()
+		pcall(configApply)
 	end,
 })
 
@@ -1921,6 +1980,22 @@ element(MoveSection, "Toggle", {
 element(MoveSection, "Slider", {
 	Title = "Walk speed", Min = 16, Max = 200, Default = CFG.speedValue, Step = 1,
 	Callback = function(value) CFG.speedValue = value end,
+})
+element(MoveSection, "Toggle", {
+	Title = "High jump",
+	Desc = "Raises SoldierMovement.jump.max_height, which the game reads on every jump",
+	Default = CFG.highJump,
+	Callback = function(state)
+		CFG.highJump = state
+		pcall(configApply)
+	end,
+})
+element(MoveSection, "Slider", {
+	Title = "Jump height", Min = 20, Max = 600, Default = CFG.jumpHeight, Step = 10,
+	Callback = function(value)
+		CFG.jumpHeight = value
+		pcall(configApply)
+	end,
 })
 element(MoveSection, "Toggle", {
 	Title = "Fly", Desc = "WASD · this game resets the body, so use Freecam if it does not move", Default = CFG.fly,
@@ -2115,6 +2190,8 @@ local function unload()
 	clearDrawings()
 	CFG.speed, CFG.bhop, CFG.spin, CFG.fly, CFG.freecam, CFG.rapidFire
 		= false, false, false, false, false, false
+	CFG.noSpread, CFG.noRecoil, CFG.highJump = false, false, false
+	pcall(configApply) -- put every config value back
 	-- Clear the gun knobs too. The agent's loops live in the Actor and cannot
 	-- be stopped from here, but every one of them checks these attributes
 	-- first: false means pass the bullet through and stop zeroing the tables.
@@ -2137,5 +2214,6 @@ end)
 
 runAgent()
 applyGunKnobs()
+configApply()
 notify("Frontlines", "Hub loaded. Right Shift toggles the menu.", "Success")
 print("[frontlines] hub loaded - RightShift menu, hold RMB aim, Delete unload")
