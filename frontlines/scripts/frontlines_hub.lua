@@ -16,8 +16,8 @@
 	method cannot leave an empty page behind.
 
 	Two facts from the dumps drive the design:
-	  1. Player.Character in this game is a 1x1x1 stub with no head, so an ESP
-	     that boxes characters draws nothing you can see. The soldier you fight
+	  1. 	Player.Character in this game is a StarterCharacter with a root and a
+	     Humanoid; the soldier you fight is a separate Workspace model. An ESP
 	     is a separate Workspace model called "soldier_model" (26 parts).
 	  2. Player.Team is nil, but the game's own client state has the real
 	     team numbers: globals.cli_teams[id] (0 = lobby, 1 and 2 = the two
@@ -61,7 +61,8 @@ local function loadLibrary()
 		if type(readfile) == "function" then
 			local okLocal, text = pcall(readfile, "scripts/Voodoo.lua")
 			if okLocal and type(text) == "string" and #text > 100000
-				and string.find(text, "Voodoo", 1, true) then
+				and string.find(text, "Voodoo", 1, true)
+				and string.find(text, "easingStyle", 1, true) then
 				source = text
 			end
 		end
@@ -813,6 +814,13 @@ local function drawEntry(model, colour)
 		setProp(slot.line, "Visible", false)
 	end
 end
+local function freeDrawing(model)
+	local slot = draws[model]
+	if not slot then return end
+	if slot.box then pcall(function() slot.box:Remove() end) end
+	if slot.line then pcall(function() slot.line:Remove() end) end
+	draws[model] = nil
+end
 local function clearDrawings()
 	for model, slot in pairs(draws) do
 		if slot.box then pcall(function() slot.box:Remove() end) end
@@ -981,7 +989,7 @@ local function updateESP()
 		if not seen[model] or not model.Parent then
 			if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
 			if entry.tag then pcall(function() entry.tag.gui:Destroy() end) end
-			hideDrawing(model)
+			freeDrawing(model)
 			bodies[model] = nil
 		end
 	end
@@ -1697,7 +1705,7 @@ element(AimSection, "Slider", {
 
 element(AimSection, "Toggle", {
 	Title = "Silent aim",
-	Desc = "Turn the bullet at spawn, so the shot follows without moving the view",
+	Desc = "Turn the bullet at spawn; needs the agent inside the game's Actor (About)",
 	Default = CFG.silentAim,
 	Callback = function(state)
 		CFG.silentAim = state
@@ -1711,7 +1719,7 @@ element(AimSection, "Toggle", {
 
 element(AimSection, "Toggle", {
 	Title = "No spread",
-	Desc = "The agent sets the game's spread table to 0",
+	Desc = "Set the game's spread table to 0; needs the agent (About says if it is on)",
 	Default = CFG.noSpread,
 	Callback = function(state)
 		CFG.noSpread = state
@@ -1721,7 +1729,7 @@ element(AimSection, "Toggle", {
 
 element(AimSection, "Toggle", {
 	Title = "No recoil",
-	Desc = "The agent zeroes the recoil table every 0.25 s",
+	Desc = "Zero the recoil table; needs the agent (About says if it is on)",
 	Default = CFG.noRecoil,
 	Callback = function(state)
 		CFG.noRecoil = state
@@ -1731,7 +1739,7 @@ element(AimSection, "Toggle", {
 
 element(AimSection, "Toggle", {
 	Title = "Rapid fire",
-	Desc = "Click again while you hold fire; 50 ms between clicks fires every time",
+	Desc = "One click keeps firing until the magazine is empty; 50 ms between clicks",
 	Default = CFG.rapidFire,
 	Callback = function(state) CFG.rapidFire = state end,
 })
@@ -1886,7 +1894,7 @@ element(MoveSection, "Slider", {
 	Callback = function(value) CFG.speedValue = value end,
 })
 element(MoveSection, "Toggle", {
-	Title = "Fly", Desc = "WASD, Space up, LeftControl down", Default = CFG.fly,
+	Title = "Fly", Desc = "WASD · this game resets the body, so use Freecam if it does not move", Default = CFG.fly,
 	Callback = function(state)
 		CFG.fly = state
 		if state then startFly() else stopFly() end
@@ -2008,12 +2016,6 @@ element(AboutSection, "Paragraph", {
 	Title = "What works in this game",
 	Content = "Clicks fire the gun: one click is one round, and a click every 50 ms kept firing in the 23:30 probe (magazine 30 to 19 over ten clicks). The game locks the body: a CFrame write, a WalkSpeed move and a velocity write were all reverted, so Fly needs an executor that can run in the Actor; use Freecam for the view. Camera aim holds while it writes every frame. The spread and recoil tables live in the Actor, so no spread and no recoil only work where the agent line says on.",
 })
-
--- The build state is public: the in-game checks read it after a load, and a
--- support run can see whether a tab call failed without the console.
-env.FRONTLINES_HUB_WINDOW = Window
-env.FRONTLINES_HUB_NOTES = buildNotes
-env.FRONTLINES_HUB_TABS = (type(Window.Tabs) == "table" and #Window.Tabs) or -1
 
 -- Open on our first page, never on an empty one.
 if AimTab and type(Window.SelectTab) == "function" then

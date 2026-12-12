@@ -56,8 +56,9 @@ real game:
   the agent line says `on`.
 - **The markers carry names.** A `friendly_marker` holds
   `name_label=AllaryNathan`, so ESP shows the real player name.
-- **The executor has Drawing**, so the box and snap line are drawn in screen
-  space; the Highlight and the tag still work without it.
+- **The executor has Drawing**, so the box and snap line can be drawn in screen
+  space. The toggles are there; I did not capture a screenshot of them, so check
+  them in a match. The Highlight and the tag work without Drawing.
 - **The library had one bug.** `TweenInfo.new` received a bad easing value and
   the window build stopped after an empty frame: five windows, zero tabs. Now
   `Util.TweenRaw` checks both enum slots and falls back, and the hub reads
