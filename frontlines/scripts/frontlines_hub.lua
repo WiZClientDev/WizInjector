@@ -134,7 +134,6 @@ local CFG = {
 	maxDistance = 1500,
 	highlight = true,
 	showName = true,
-	showHealth = true,
 	showDistance = true,
 	box = true,            -- 2D box drawn with Drawing, when the executor has it
 	snapline = true,       -- line from the bottom of the screen to the box
@@ -353,6 +352,14 @@ if type(globals) ~= "table" then
 	workspace:SetAttribute("FL_AGENT", "no globals yet")
 	return
 end
+-- One set of loops per Actor VM. A second start (the button pressed again)
+-- would otherwise add another Heartbeat writer and another 0.25 s loop.
+if env.__FL_AGENT_RUNNING then
+	workspace:SetAttribute("FL_AGENT", "on")
+	workspace:SetAttribute("FL_AGENT_AT", os.clock())
+	return
+end
+env.__FL_AGENT_RUNNING = true
 
 local function teamOf()
 	local teams = globals.sol_teams or globals.cli_teams
@@ -1420,7 +1427,10 @@ local function fetchFeature()
 	local path = "frontlines/scripts/frontlines_features.lua"
 	if type(readfile) == "function" then
 		local ok, text = pcall(readfile, path)
-		if ok and type(text) == "string" and #text > 1000 then return text, path end
+		if ok and type(text) == "string" and #text > 1000
+			and string.find(text, "FRONTLINES FEATURE PROBE", 1, true) then
+			return text, path
+		end
 	end
 	for _, url in ipairs(FEATURE_URLS) do
 		local ok, body = pcall(function() return game:HttpGet(url) end)
@@ -1513,9 +1523,9 @@ local function rapidTick()
 	if type(mouse1click) == "function" then
 		pcall(mouse1click)
 	elseif type(mouse1press) == "function" and type(mouse1release) == "function" then
+		-- No yield: this runs inside a render step. Release on the next tick.
 		pcall(mouse1press)
-		task.wait(0.01)
-		pcall(mouse1release)
+		task.delay(0.01, function() pcall(mouse1release) end)
 	else
 		local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
 		if okVim and vim then
@@ -2105,6 +2115,14 @@ local function unload()
 	clearDrawings()
 	CFG.speed, CFG.bhop, CFG.spin, CFG.fly, CFG.freecam, CFG.rapidFire
 		= false, false, false, false, false, false
+	-- Clear the gun knobs too. The agent's loops live in the Actor and cannot
+	-- be stopped from here, but every one of them checks these attributes
+	-- first: false means pass the bullet through and stop zeroing the tables.
+	pcall(function()
+		workspace:SetAttribute("FL_NOSPREAD", false)
+		workspace:SetAttribute("FL_NORECOIL", false)
+		workspace:SetAttribute("FL_SILENT", false)
+	end)
 	local _, hum = character()
 	if hum then pcall(function() hum.WalkSpeed = CFG.baseWalk end) end
 	dropAll()

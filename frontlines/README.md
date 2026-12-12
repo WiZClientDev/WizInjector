@@ -62,8 +62,9 @@ real game:
 - **The client's own code is readable.** `decompile` returns the systems under
   `frontlines_client_actor`. The fire rate is
   `globals.fpv_sol_equipment.curr_equipment.fire_params.rpm`
-  (`systems.control.fpv_sol_control`, AUTO mode: each shot waits
-  `60 / rpm` seconds). Spread is `globals.fpv_sol_spread.spread`, read at bullet
+  (`systems.control.fpv_sol_control`: MANUAL fires per trigger, AUTO fires while
+  held, and the third cycle mode waits `60 / rpm` seconds between shots). Spread
+  is `globals.fpv_sol_spread.spread`, read at bullet
   spawn (`fpv_sol_firearm_bullet`). Recoil is `globals.fpv_sol_recoil`, filled
   from each gun's `recoil_params` (`fpv_sol_recoil_anim`). Movement is
   `globals.fpv_sol_movement` (`soldier_movement`). These are plain tables in the
