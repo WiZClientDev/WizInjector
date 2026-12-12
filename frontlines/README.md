@@ -32,10 +32,40 @@ so the menu still builds instead of stopping on one empty page. The window opens
 on the Aim tab, never on an empty one, and the built-in Settings tab is off.
 
 - Visuals: ESP, team check, marker teams, free-for-all switch, team signature
-  box, colours
-- Aim: hold right mouse; cone, smooth, part, wall check, max distance
-- Movement: speed, fly, bunnyhop, spin
-- Dump: file path, run/stop, quiet log, copy signature
+  box, colours, 2D box, snap line, the player name from the game's marker
+- Aim: hold right mouse; cone, smooth, part, wall check, max distance; rapid
+  fire; no spread; no recoil
+- Movement: speed, fly, bunnyhop, spin, freecam (view only)
+- Dump: file path, run/stop, quiet log, copy signature, feature probe
+
+## v1.1: what the in-game probes proved
+
+The 23:29 to 23:33 probes in place 5938036553 answered the feature list on the
+real game:
+
+- **Clicks fire the gun.** One click is one round: the HUD magazine went 30 to
+  29. Ten clicks 50 ms apart fired all ten (30 to 19), so **Rapid fire** uses a
+  50 ms click loop. The game reloads by itself when the magazine is empty.
+- **The body is locked.** A CFrame write (+8 studs), a per-frame velocity write
+  and `Humanoid:Move` were all reverted in the same frame. WalkSpeed stays where
+  it is set. **Fly** therefore needs an executor with `run_on_actor`; **Freecam**
+  gives the view without the body.
+- **The camera holds when it is written every frame.** A forced look stayed at
+  0 degrees of error while a render step wrote it, so **Aimbot** moves the view.
+  Silent aim and the spread/recoil tables live in the Actor and only work where
+  the agent line says `on`.
+- **The markers carry names.** A `friendly_marker` holds
+  `name_label=AllaryNathan`, so ESP shows the real player name.
+- **The executor has Drawing**, so the box and snap line are drawn in screen
+  space; the Highlight and the tag still work without it.
+- **The library had one bug.** `TweenInfo.new` received a bad easing value and
+  the window build stopped after an empty frame: five windows, zero tabs. Now
+  `Util.TweenRaw` checks both enum slots and falls back, and the hub reads
+  `scripts/Voodoo.lua` first when the executor has a local copy.
+
+`scripts/frontlines_features.lua` is the short probe (about 8 s) behind those
+numbers. `Feature probe` in the menu runs it and writes
+`frontlines/features_<timestamp>.txt`; run it again after a game update.
 
 The ESP follows what the dumps proved: `Player.Character` is a 1x1x1 stub, so
 the boxes go on the `soldier_model` bodies. Three team sources, strongest

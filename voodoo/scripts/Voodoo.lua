@@ -608,6 +608,21 @@ end
 
 -- Animates exactly as asked: no motion switch and no speed multiplier. Only
 -- timers that must stay honest use this (a notification's lifetime).
+-- TweenInfo.new throws when the style or direction is not an EnumItem of the
+-- right type, and one wrong caller then kills the whole window build. Both
+-- slots are checked here, so a bad value falls back instead.
+local function easingStyle(value)
+	local ok, enumType = pcall(function() return value.EnumType end)
+	if ok and enumType == Enum.EasingStyle then return value end
+	return Enum.EasingStyle.Quad
+end
+
+local function easingDirection(value)
+	local ok, enumType = pcall(function() return value.EnumType end)
+	if ok and enumType == Enum.EasingDirection then return value end
+	return Enum.EasingDirection.Out
+end
+
 function Util.TweenRaw(instance, properties, duration, style, direction, delayTime)
 	duration = duration or 0.14
 	if not V.Services.TweenService then
@@ -616,8 +631,8 @@ function Util.TweenRaw(instance, properties, duration, style, direction, delayTi
 	end
 	local info = TweenInfo.new(
 		duration,
-		style or Enum.EasingStyle.Quad,
-		direction or Enum.EasingDirection.Out,
+		easingStyle(style),
+		easingDirection(direction),
 		0,
 		false,
 		delayTime or 0

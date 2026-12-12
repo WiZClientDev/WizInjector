@@ -2,10 +2,12 @@
 	FRONTLINES HUB  -  frontlines_hub.lua
 
 	One menu for everything we built:
-	  Visuals  - ESP on the real soldier models, teams from the game's own table
-	  Aim      - silent aim: the bullet is turned at spawn, hold right mouse
-	  Movement - fly, speed, bunnyhop, spin
-	  Dump     - runs frontlines_dump.lua and sets its _G knobs
+	  Visuals  - ESP on the real soldier models, teams from the game's own table,
+	             2D box and snap line, and the name the game writes on its marker
+	  Aim      - camera aim that holds the view, silent aim when the executor can
+	             run code in the game's Actor, rapid fire, no spread, no recoil
+	  Movement - speed, bunnyhop, spin, freecam, fly (fly needs body control)
+	  Dump     - runs frontlines_dump.lua and the short feature probe
 
 	The interface is Voodoo 1.10.0 (this repo's voodoo/scripts/Voodoo.lua), and
 	the menu is called Voodo Frontlines. The calls follow the library README: Window:Tab,
@@ -54,7 +56,17 @@ local function loadLibrary()
 	local ok, result = pcall(function()
 		local source
 		local lastError
+		-- A local copy wins, so a library fix can be tested before the published
+		-- file catches up. Without one, the download runs as before.
+		if type(readfile) == "function" then
+			local okLocal, text = pcall(readfile, "scripts/Voodoo.lua")
+			if okLocal and type(text) == "string" and #text > 100000
+				and string.find(text, "Voodoo", 1, true) then
+				source = text
+			end
+		end
 		for _, base in ipairs({ BASE, MIRROR, FALLBACK }) do
+			if source then break end
 			local got, body = pcall(function() return game:HttpGet(base .. "/Voodoo.lua") end)
 			if got and type(body) == "string" and #body > 1024 and body:sub(1, 1) ~= "<" then
 				source = body
@@ -123,6 +135,9 @@ local CFG = {
 	showName = true,
 	showHealth = true,
 	showDistance = true,
+	box = true,            -- 2D box drawn with Drawing, when the executor has it
+	snapline = true,       -- line from the bottom of the screen to the box
+	markerNames = true,    -- the game's marker carries the real player name
 	enemyColor = Color3.fromRGB(255, 65, 65),
 	friendColor = Color3.fromRGB(70, 200, 255),
 	unknownColor = Color3.fromRGB(235, 200, 90),
@@ -139,9 +154,15 @@ local CFG = {
 	aimPredict = 0,
 	aimMaxDistance = 900,
 
+	-- gun
+	rapidFire = false,  -- click again while fire is held; 50 ms was proven in game
+	rapidGap = 50,      -- milliseconds between clicks
+
 	-- movement
 	fly = false,
 	flySpeed = 90,
+	freecam = false,
+	freecamSpeed = 60,
 	speed = false,
 	speedValue = 55,
 	baseWalk = 16,
@@ -659,7 +680,7 @@ local function markerOf(entry)
 	local now = os.clock()
 	if entry.markerAt and now - entry.markerAt < 2 then return entry.marker end
 	entry.markerAt = now
-	entry.marker = nil
+	entry.marker, entry.markerName = nil, nil
 	local ok, all = pcall(function() return entry.model:GetDescendants() end)
 	if ok and type(all) == "table" then
 		for _, node in ipairs(all) do
@@ -667,11 +688,25 @@ local function markerOf(entry)
 			if okClass and (class == "BillboardGui" or class == "SurfaceGui") then
 				local okName, name = pcall(function() return node.Name end)
 				local lower = string.lower(tostring(name or ""))
+				local side = nil
 				if string.find(lower, "friend", 1, true) then
-					entry.marker = "friendly"
-					break
+					side = "friendly"
 				elseif string.find(lower, "enemy", 1, true) then
-					entry.marker = "enemy"
+					side = "enemy"
+				end
+				if side then
+					entry.marker = side
+					-- The marker carries the player's name in a text label: the
+					-- 23:29 probe read name_label=AllaryNathan on friendly_marker.
+					for _, child in ipairs(node:GetDescendants()) do
+						if child:IsA("TextLabel") then
+							local text = tostring(child.Text or "")
+							if string.find(text, "%S") then
+								entry.markerName = text
+								break
+							end
+						end
+					end
 					break
 				end
 			end
@@ -695,7 +730,99 @@ local function paintEntry(entry, colour, label, distance)
 	end
 end
 
+-- 2D box and snap line. A BillboardGui cannot draw a rectangle in screen
+-- space, so the box uses the executor's Drawing API. Drawing is missing on some
+-- executors: the highlight and the tag still work and nothing throws.
+local draws = {}
+local function newDrawing(kind)
+	if type(Drawing) ~= "table" or type(Drawing.new) ~= "function" then return nil end
+	local ok, object = pcall(Drawing.new, kind)
+	return ok and object or nil
+end
+local function setProp(object, name, value)
+	if object then pcall(function() object[name] = value end) end
+end
+local function slotOf(model)
+	local slot = draws[model]
+	if slot then return slot end
+	slot = { box = newDrawing("Square"), line = newDrawing("Line") }
+	setProp(slot.box, "Thickness", 1)
+	setProp(slot.box, "Filled", false)
+	setProp(slot.box, "Transparency", 0.15)
+	setProp(slot.line, "Thickness", 1)
+	setProp(slot.line, "Transparency", 0.25)
+	draws[model] = slot
+	return slot
+end
+local function hideDrawing(model)
+	local slot = draws[model]
+	if not slot then return end
+	setProp(slot.box, "Visible", false)
+	setProp(slot.line, "Visible", false)
+end
+local function boxCorners(model)
+	local ok, cf, size = pcall(function() return model:GetBoundingBox() end)
+	if not ok or not cf or not size then return nil end
+	local camera = Camera or Workspace.CurrentCamera
+	if not camera then return nil end
+	local minX, minY, maxX, maxY, seen = math.huge, math.huge, -math.huge, -math.huge, false
+	for xi = 0, 1 do
+		for yi = 0, 1 do
+			for zi = 0, 1 do
+				local corner = (cf * CFrame.new((xi - 0.5) * size.X, (yi - 0.5) * size.Y, (zi - 0.5) * size.Z)).Position
+				local point = camera:WorldToViewportPoint(corner)
+				if point.Z > 0 then
+					seen = true
+					if point.X < minX then minX = point.X end
+					if point.Y < minY then minY = point.Y end
+					if point.X > maxX then maxX = point.X end
+					if point.Y > maxY then maxY = point.Y end
+				end
+			end
+		end
+	end
+	if not seen then return nil end
+	if maxX - minX < 2 or maxY - minY < 2 then return nil end
+	return minX, minY, maxX, maxY
+end
+local function drawEntry(model, colour)
+	if not (CFG.box or CFG.snapline) then
+		hideDrawing(model)
+		return
+	end
+	if type(Drawing) ~= "table" then return end
+	local slot = slotOf(model)
+	local x1, y1, x2, y2 = boxCorners(model)
+	if not x1 then
+		hideDrawing(model)
+		return
+	end
+	local width, height = x2 - x1, y2 - y1
+	setProp(slot.box, "Visible", CFG.box == true)
+	setProp(slot.box, "Color", colour)
+	setProp(slot.box, "Position", Vector2.new(x1, y1))
+	setProp(slot.box, "Size", Vector2.new(width, height))
+	local camera = Camera or Workspace.CurrentCamera
+	local vp = camera and camera.ViewportSize
+	if CFG.snapline and vp then
+		setProp(slot.line, "Visible", true)
+		setProp(slot.line, "Color", colour)
+		setProp(slot.line, "From", Vector2.new(vp.X / 2, vp.Y))
+		setProp(slot.line, "To", Vector2.new(x1 + width / 2, y2))
+	else
+		setProp(slot.line, "Visible", false)
+	end
+end
+local function clearDrawings()
+	for model, slot in pairs(draws) do
+		if slot.box then pcall(function() slot.box:Remove() end) end
+		if slot.line then pcall(function() slot.line:Remove() end) end
+		draws[model] = nil
+	end
+end
+
 local function dropAll()
+	clearDrawings()
 	for model, entry in pairs(bodies) do
 		if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
 		if entry.tag then pcall(function() entry.tag.gui:Destroy() end) end
@@ -831,16 +958,21 @@ local function updateESP()
 			else
 				colour, label = CFG.unknownColor, "PLAYER"
 			end
+			if CFG.markerNames and entry.marker and entry.markerName then
+				label = entry.markerName
+			end
 			if distance <= CFG.maxDistance then
 				if not (friendly and CFG.teamCheck) then
 					paintEntry(entry, colour, label, distance)
+					drawEntry(model, colour)
 					espState.count = espState.count + 1
 					if side == "enemy" then espState.enemies = espState.enemies + 1
 					elseif side == nil then espState.unknown = espState.unknown + 1 end
 				end
-			elseif entry.highlight then
-				entry.highlight.Enabled = false
+			else
+				if entry.highlight then entry.highlight.Enabled = false end
 				if entry.tag then entry.tag.gui.Enabled = false end
+				hideDrawing(model)
 			end
 		end
 	end
@@ -849,6 +981,7 @@ local function updateESP()
 		if not seen[model] or not model.Parent then
 			if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
 			if entry.tag then pcall(function() entry.tag.gui:Destroy() end) end
+			hideDrawing(model)
 			bodies[model] = nil
 		end
 	end
@@ -1111,9 +1244,45 @@ end
 
 local spinAngle = 0
 
+-- Freecam: the body is locked by this game (a CFrame write is reverted in the
+-- same frame), but a camera write holds while it is applied every frame. This
+-- is a view-only fly, and it says so in the menu.
+local freecam = { previous = nil }
+local function stopFreecam()
+	if freecam.previous and Camera then
+		pcall(function() Camera.CameraType = freecam.previous end)
+	end
+	freecam.previous = nil
+end
+local function freecamTick(dt)
+	if not CFG.freecam then
+		if freecam.previous then stopFreecam() end
+		return
+	end
+	local camera = Camera or Workspace.CurrentCamera
+	if not camera then return end
+	if not freecam.previous then
+		freecam.previous = camera.CameraType
+		pcall(function() camera.CameraType = Enum.CameraType.Scriptable end)
+	end
+	local direction = ZERO
+	local look = camera.CFrame.LookVector
+	local right = camera.CFrame.RightVector
+	if UIS:IsKeyDown(Enum.KeyCode.W) then direction = direction + look end
+	if UIS:IsKeyDown(Enum.KeyCode.S) then direction = direction - look end
+	if UIS:IsKeyDown(Enum.KeyCode.D) then direction = direction + right end
+	if UIS:IsKeyDown(Enum.KeyCode.A) then direction = direction - right end
+	if UIS:IsKeyDown(Enum.KeyCode.Space) then direction = direction + Vector3.new(0, 1, 0) end
+	if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then direction = direction - Vector3.new(0, 1, 0) end
+	if direction.Magnitude > 0 then
+		camera.CFrame = camera.CFrame + direction.Unit * (tonumber(CFG.freecamSpeed) or 60) * (dt or (1 / 60))
+	end
+end
+
 local function movementTick(dt)
 	local step = dt or (1 / 60)
 	flyStep()
+	freecamTick(step)
 	if CFG.speed then
 		local _, hum = character()
 		if hum and hum.WalkSpeed ~= CFG.speedValue then hum.WalkSpeed = CFG.speedValue end
@@ -1220,6 +1389,49 @@ local function stopDump()
 	notify("Dump", "No dump is running", "Warning")
 end
 
+-- The feature probe is short (about 8 s) and writes its own report. It is the
+-- quick way to re-answer the ammo labels, marker names, click fire, movement
+-- and camera after a game update, without the full dump.
+local FEATURE_URLS = {
+	"https://raw.githubusercontent.com/WiZClientDev/WizInjector/main/frontlines/scripts/frontlines_features.lua",
+	"https://cdn.jsdelivr.net/gh/WiZClientDev/WizInjector@main/frontlines/scripts/frontlines_features.lua",
+}
+local function fetchFeature()
+	local path = "frontlines/scripts/frontlines_features.lua"
+	if type(readfile) == "function" then
+		local ok, text = pcall(readfile, path)
+		if ok and type(text) == "string" and #text > 1000 then return text, path end
+	end
+	for _, url in ipairs(FEATURE_URLS) do
+		local ok, body = pcall(function() return game:HttpGet(url) end)
+		if ok and type(body) == "string" and #body > 1000
+			and string.find(body, "FRONTLINES FEATURE PROBE", 1, true) then
+			return body, url
+		end
+	end
+	return nil, nil
+end
+local function runFeatureProbe()
+	local source, origin = fetchFeature()
+	if not source then
+		notify("Feature probe", "No local file and both download URLs failed", "Error")
+		return
+	end
+	local compiler = type(loadstring) == "function" and loadstring or load
+	local chunk, err = nil, nil
+	if type(compiler) == "function" then chunk, err = compiler(source, "frontlines_features") end
+	if not chunk then
+		notify("Feature probe", "Compile error: " .. tostring(err), "Error")
+		return
+	end
+	local okRun, runErr = pcall(chunk)
+	if not okRun then
+		notify("Feature probe", "Run error: " .. tostring(runErr), "Error")
+		return
+	end
+	notify("Feature probe", "Done: report in frontlines/features_*.txt", "Success")
+end
+
 --==========================================================================
 -- LOOP
 --==========================================================================
@@ -1227,12 +1439,72 @@ local connections = {}
 local lastESP = 0
 
 local statusAt = 0
+
+-- Rapid fire: this game fires once per click and took a click every 50 ms in
+-- the feature probe (magazine 30 -> 19 over ten clicks). Held fire is slower,
+-- so a click loop is the real rate increase. Only while the left button is held.
+-- The magazine label in the combat HUD. It is the only client-side ammo
+-- number: MagAmmoLabel went 30 -> 29 on one click in the 23:29 probe.
+local function hudMag()
+	local ok, value = pcall(function()
+		local gui = LocalPlayer.PlayerGui:FindFirstChild("frontlines_gui")
+		local ncf = gui and gui:FindFirstChild("NonCinematicFrame")
+		local combat = ncf and ncf:FindFirstChild("CombatFrame")
+		local hud = combat and combat:FindFirstChild("hud")
+		local equipment = hud and hud:FindFirstChild("EquipmentFrame")
+		local holder = equipment and equipment:FindFirstChild("EquipmentHolderFrame")
+		local frame = holder and holder:FindFirstChild("AmmoFrame")
+		local label = frame and frame:FindFirstChild("MagAmmoLabel")
+		return label and tostring(label.Text) or "?"
+	end)
+	return ok and value or "?"
+end
+
+local rapid = { at = 0, till = 0, lastMag = nil, checkAt = 0 }
+-- The mouse state is not reliable in every executor, so a drop in the HUD
+-- magazine also counts as "the player is firing" and keeps the loop alive for
+-- a moment. One held shot then dumps the magazine instead of stopping early.
+local function rapidWatch()
+	local clock = os.clock()
+	if clock - (rapid.checkAt or 0) < 0.1 then return end
+	rapid.checkAt = clock
+	local mag = tonumber(hudMag())
+	if mag and rapid.lastMag and mag < rapid.lastMag then
+		rapid.till = clock + 0.35
+	end
+	rapid.lastMag = mag
+end
+local function rapidTick()
+	if not CFG.rapidFire then return end
+	local clock = os.clock()
+	local okPress, pressed = pcall(function()
+		return UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+	end)
+	local firing = (okPress and pressed) or clock < (rapid.till or 0)
+	if not firing then return end
+	if clock < rapid.at then return end
+	rapid.at = clock + clamp(tonumber(CFG.rapidGap) or 50, 20, 200) / 1000
+	local camera = Camera or Workspace.CurrentCamera
+	local vp = camera and camera.ViewportSize
+	if not vp then return end
+	if type(mouse1click) == "function" then
+		pcall(mouse1click, vp.X / 2, vp.Y / 2)
+	else
+		local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+		if okVim and vim then
+			pcall(function() vim:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0) end)
+			pcall(function() vim:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end)
+		end
+	end
+end
+
 -- Declared here so the frame loop sees the same variable the menu assigns later:
 -- a local created after this function is a different, invisible binding.
 local refreshStatus
 local function frame(dt)
 	-- Movement is per frame: bunnyhop and fly at 4 Hz is a stutter step.
 	pcall(movementTick, dt)
+	pcall(rapidWatch)
 	statusAt = statusAt + (dt or 0)
 	if statusAt >= 1 and refreshStatus then
 		statusAt = 0
@@ -1247,8 +1519,9 @@ end
 
 pcall(function()
 	RunService:BindToRenderStep("FrontlinesHub", Enum.RenderPriority.Camera.Value + 1, function(dt)
-		pcall(aimTick, dt)
 		pcall(frame, dt)
+		pcall(aimTick, dt)
+		pcall(rapidTick)
 	end)
 end)
 
@@ -1271,13 +1544,20 @@ pcall(updateESP)
 -- missing method would stop the build halfway: the window would stay open with
 -- an empty page and no tabs, which is what happened before. Now a failed call
 -- is recorded, printed, and shown in About, and the rest of the menu builds.
-local BUILD = "voodo frontlines 1.0"
+local BUILD = "voodo frontlines 1.1"
 local buildNotes = {}
 
 local function noteBuild(text)
 	text = tostring(text)
 	buildNotes[#buildNotes + 1] = text
 	print("[voodo] " .. text)
+	-- A note is the only sign that one library call failed, and the console is
+	-- not always readable. Keep the list on disk as it grows.
+	pcall(function()
+		if type(writefile) == "function" then
+			writefile("frontlines/hub_build.txt", table.concat(buildNotes, "\n"))
+		end
+	end)
 end
 
 local okWindow, Window = pcall(function()
@@ -1357,10 +1637,11 @@ local function setText(label, text)
 end
 
 local function status()
-	return string.format("bodies %d · drawn %d · enemy %d · unknown %d · split %s · my team %s · agent %s · aim %s",
+	return string.format("bodies %d · drawn %d · enemy %d · unknown %d · split %s · my team %s · agent %s · aim %s · ammo %s · rapid %s",
 		#scanBodies(), espState.count, espState.enemies, espState.unknown,
 		espState.split, tostring(espState.myTeam or "?"),
-		agentState.ok and tostring(agentState.via) or "off", aimState())
+		agentState.ok and tostring(agentState.via) or "off", aimState(),
+		hudMag(), CFG.rapidFire and (tostring(CFG.rapidGap) .. "ms") or "off")
 		.. string.format(" · hits %d", agentInfo().hits)
 end
 
@@ -1448,6 +1729,22 @@ element(AimSection, "Toggle", {
 	end,
 })
 
+element(AimSection, "Toggle", {
+	Title = "Rapid fire",
+	Desc = "Click again while you hold fire; 50 ms between clicks fires every time",
+	Default = CFG.rapidFire,
+	Callback = function(state) CFG.rapidFire = state end,
+})
+
+element(AimSection, "Slider", {
+	Title = "Rapid gap",
+	Desc = "Milliseconds between clicks; 50 was proven in game",
+	Min = 30, Max = 150, Default = CFG.rapidGap, Step = 10, Suffix = "ms",
+	Callback = function(value) CFG.rapidGap = value end,
+})
+
+local ammoLabel = element(AimSection, "Label", "magazine: ?")
+
 element(AimSection, "Paragraph", {
 	Title = "Where the shot goes",
 	Content = "Silent aim and the gun mods need the agent inside the game's Actor. Open About: if it says agent: off, the aim moves the camera only, and the game fires along its own aim.",
@@ -1533,6 +1830,24 @@ element(EspSection, "Toggle", {
 	Title = "Distance", Default = CFG.showDistance,
 	Callback = function(state) CFG.showDistance = state end,
 })
+element(EspSection, "Toggle", {
+	Title = "Box",
+	Desc = "2D box from the model bounds; needs the executor's Drawing API",
+	Default = CFG.box,
+	Callback = function(state) CFG.box = state end,
+})
+element(EspSection, "Toggle", {
+	Title = "Snap line",
+	Desc = "Line from the bottom of the screen to the body",
+	Default = CFG.snapline,
+	Callback = function(state) CFG.snapline = state end,
+})
+element(EspSection, "Toggle", {
+	Title = "Marker names",
+	Desc = "Show the player name the game writes on its friendly/enemy marker",
+	Default = CFG.markerNames,
+	Callback = function(state) CFG.markerNames = state end,
+})
 element(EspSection, "Slider", {
 	Title = "Max distance", Min = 100, Max = 5000, Default = CFG.maxDistance, Step = 50,
 	Callback = function(value) CFG.maxDistance = value end,
@@ -1582,6 +1897,19 @@ element(MoveSection, "Slider", {
 	Callback = function(value) CFG.flySpeed = value end,
 })
 element(MoveSection, "Toggle", {
+	Title = "Freecam",
+	Desc = "WASD, Space up, LeftControl down; this moves the view, not the body",
+	Default = CFG.freecam,
+	Callback = function(state)
+		CFG.freecam = state
+		if not state then stopFreecam() end
+	end,
+})
+element(MoveSection, "Slider", {
+	Title = "Freecam speed", Min = 20, Max = 300, Default = CFG.freecamSpeed, Step = 5,
+	Callback = function(value) CFG.freecamSpeed = value end,
+})
+element(MoveSection, "Toggle", {
 	Title = "Bunnyhop", Desc = "Hold Space", Default = CFG.bhop,
 	Callback = function(state) CFG.bhop = state end,
 })
@@ -1616,6 +1944,11 @@ element(DumpSection, "Button", {
 	Title = "Run dumper",
 	Desc = "Reads the file above, or downloads the published dump, then runs its timed pass",
 	Callback = function() pcall(runDump) end,
+})
+element(DumpSection, "Button", {
+	Title = "Feature probe",
+	Desc = "Ammo labels, marker names, click fire test, movement and camera in about 8 s",
+	Callback = function() pcall(runFeatureProbe) end,
 })
 element(DumpSection, "Button", {
 	Title = "Stop dumper",
@@ -1671,6 +2004,16 @@ element(AboutSection, "Paragraph", {
 	Title = "Reading the dump",
 	Content = "The dump writes a report and a live log under frontlines/dumps. Read FINAL VERDICT first: it says which click method fires the gun, which feature labels a teammate, the shoot remote it found and the part to aim at. Then RUN HEALTH and EXECUTOR / AGENT. If Run dumper says nothing, it now prints the reason in the console and in a notification.",
 })
+element(AboutSection, "Paragraph", {
+	Title = "What works in this game",
+	Content = "Clicks fire the gun: one click is one round, and a click every 50 ms kept firing in the 23:30 probe (magazine 30 to 19 over ten clicks). The game locks the body: a CFrame write, a WalkSpeed move and a velocity write were all reverted, so Fly needs an executor that can run in the Actor; use Freecam for the view. Camera aim holds while it writes every frame. The spread and recoil tables live in the Actor, so no spread and no recoil only work where the agent line says on.",
+})
+
+-- The build state is public: the in-game checks read it after a load, and a
+-- support run can see whether a tab call failed without the console.
+env.FRONTLINES_HUB_WINDOW = Window
+env.FRONTLINES_HUB_NOTES = buildNotes
+env.FRONTLINES_HUB_TABS = (type(Window.Tabs) == "table" and #Window.Tabs) or -1
 
 -- Open on our first page, never on an empty one.
 if AimTab and type(Window.SelectTab) == "function" then
@@ -1685,6 +2028,7 @@ refreshStatus = function()
 		setText(agentLabel, "agent: " .. (agentState.ok and tostring(agentState.via) or tostring(agentState.err or "off"))
 			.. " · aim: " .. aimState())
 		setText(buildLabel, buildLine())
+		setText(ammoLabel, "magazine: " .. hudMag())
 		local model = localBody()
 		local entry = model and entryOf(model)
 		if entry and entry.sig then
@@ -1736,7 +2080,10 @@ local function unload()
 	pcall(function() RunService:UnbindFromRenderStep("FrontlinesHub") end)
 	releaseCamera()
 	stopFly()
-	CFG.speed, CFG.bhop, CFG.spin, CFG.fly = false, false, false, false
+	stopFreecam()
+	clearDrawings()
+	CFG.speed, CFG.bhop, CFG.spin, CFG.fly, CFG.freecam, CFG.rapidFire
+		= false, false, false, false, false, false
 	local _, hum = character()
 	if hum then pcall(function() hum.WalkSpeed = CFG.baseWalk end) end
 	dropAll()
