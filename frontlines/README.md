@@ -87,9 +87,9 @@ real game:
 `Feature probe` in the menu runs it and writes
 `frontlines/features_<timestamp>.txt`; run it again after a game update. Since
 v1.3 it saves **every** client script under a unique name in
-`frontlines/src_<timestamp>/`: the 281 Actor scripts (2.06 MB) and every other
-client script (`rs_*`, `sp_*`, `ps_*`; 249 files, 1.29 MB in the 01:55 run, 530
-files on disk). It searches both trees for remotes, `SetNetworkOwner`, movement
+`frontlines/src_<timestamp>/`: the 281 Actor scripts (2.06 MB) and the other
+client scripts (`rs_*`, `sp_*`, `ps_*`; 249 saved, 1 skipped, 1.29 MB in the
+01:55 run, 530 files on disk). It searches both trees for remotes, `SetNetworkOwner`, movement
 writes, `WalkSpeed`, camera writes, `FrontlinesConfigurations` and
 `arsenal_data`, writes the full config values to
 `frontlines/config_<timestamp>.txt` (2169 nodes), and reports which hook tools
@@ -121,9 +121,11 @@ corrected one of them.
   `spread_parameters.hipfire_spread` and `recoil_params` from that compiled
   descriptor. Nothing reads the config Values again: `_set_arsenal_data_by_path`
   only copies a server-sent value into both. Zeroing all 40 spread nodes live
-  (and restoring 49) changed nothing in the fired groups. The hub no longer
-  writes the gun config, so **No spread** and **No recoil** are agent-only again
-  (`run_on_actor`); their menu text says so.
+  (and restoring 49) showed no measurable change in the fired groups, but that
+  test was noisy (the player died and respawned every few seconds); the module
+  dump is the proof, not the shots. The hub no longer writes the gun config, so
+  **No spread** and **No recoil** are agent-only again (`run_on_actor`); their
+  menu text says so.
 - **High jump stays.** `fpv_sol_movement_core` reads
   `SoldierMovement.jump.max_height.Value` on every jump, so the config knob
   (4 to 120) still reaches the game.
@@ -133,9 +135,9 @@ corrected one of them.
   `ReplicatedStorage.frontlines_assets.arsenal.universal.meshes.tracer`.
 - **The real mouse turns the real aim.** Ten `mousemoverel(30,0)` calls turned
   the view 44.8 degrees and eight `mousemoverel(40,0)` turned yaw 255 degrees;
-  `mousemoverel(0, +/-40)` did not move pitch. A camera write shows the view but
-  the gun fires along the mouse, so real mouse moves are the aim path that
-  reaches the gun.
+  `mousemoverel(0, +/-40)` did not move pitch. A camera write moves the picture
+  only (13:03 log), so spaced `mousemoverel` calls are the input that turns the
+  real view.
 - **Two ESP bugs found live and fixed.** The first in-match check showed the hub
   drawing your own body as `PLAYER` (tag `4 studs | PLAYER`, highlight on) and
   leaving a team-checked teammate with the default red highlight and an empty
@@ -146,8 +148,8 @@ corrected one of them.
   checks had no friendly marker, so the teammate hide was not seen again; it is
   the same skip branch.
 - **More dumps, same script.** `scripts/frontlines_features.lua` v1.3 (the
-  `Feature probe` button) saves every other client script too: 249 files
-  (`rs_*`, `sp_*`, `ps_*`, `pg_*`, `li_*`), 1.29 MB, next to the 281 Actor
+  `Feature probe` button) saves the other client scripts too: 249 saved, 1
+  skipped (`rs_*` 161, `sp_*` 44, `ps_*` 44), 1.29 MB, next to the 281 Actor
   scripts, 530 files in `frontlines/src_<stamp>/`. It writes the full
   `FrontlinesConfigurations` values (2169 nodes) to
   `frontlines/config_<stamp>.txt` and a read-only hook report.
@@ -882,8 +884,9 @@ changes: the ESP falls back to appearance and the aim to the camera.
 
 The 13:03 aim log showed the old failure: `mousemoverel` never turned the view
 (asked 1501 degrees, got -69), the camera write moved the picture only, and 13
-clicks gave 0 kills. (v1.2: spaced `mousemoverel` calls do turn the view, 10 x
-30 turned 44.8 degrees, so the 13:03 loop lost its moves in the timing.) The shot is not fired along the camera. The client spawns
+clicks gave 0 kills. (v1.2: spaced `mousemoverel` calls did turn the view:
+10 x `mousemoverel(30,0)` turned 44.8 degrees.) The shot is not fired along
+the camera. The client spawns
 the bullet itself, and the agent replaces the velocity at that spawn. The speed
 is kept and only the direction changes, and the camera is left alone, so the
 picture no longer spins.

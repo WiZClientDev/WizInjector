@@ -12,8 +12,9 @@
 	  CAMERA    a forced look, held by a render step, and its error
 	  CODE      every client Actor script decompiled and saved (about 70 s),
 	            the whole tree searched, and the writable config counted;
-	            then every other client script (ReplicatedStorage packages,
-	            PlayerScripts, GUIs, Lighting) is saved with w_ names
+	            then the other client scripts (ReplicatedStorage packages,
+	            PlayerScripts, GUIs, Lighting) are saved with prefix names
+	            (rs_, sp_, ps_, ...)
 	  CONFIG    the values of FrontlinesConfigurations saved to a text file
 	  HOOKS     which hook tools this executor has and the game metatable
 	            state (read only: nothing is hooked or written)
@@ -318,7 +319,8 @@ end
 -- The Actor holds the combat code, but not all of the client code: the shared
 -- packages live in ReplicatedStorage (framework_shared.packages.arsenal_data
 -- is the module that copies the gun config into the Actor's own tables). Save
--- every other client script too, with w_ names, and search the same words.
+-- the other client scripts too, with prefix names (rs_, sp_, ps_, ...), and
+-- search the same words.
 add("")
 add("CODE world scripts (ReplicatedStorage, PlayerScripts, GUIs, Lighting)")
 local worldCap, worldBytesCap = 500, 8 * 1024 * 1024
@@ -328,6 +330,51 @@ local whuntKeys = { "set_arsenal_data_by_path", "compile_arsenal_subgraph_data",
 local wHunt = {}
 for index = 1, #whuntKeys do wHunt[index] = {} end
 local wUsed = {}
+local function wName(tag, full)
+	local base = tag .. "_" .. full:gsub("[^%w]+", "_"):sub(-120)
+	local name, suffix = base, 1
+	while wUsed[name] do suffix = suffix + 1; name = base .. "_" .. suffix end
+	wUsed[name] = true
+	return name
+end
+local function wHuntScan(full, source)
+	local lower = string.lower(source)
+	for index, key in ipairs(whuntKeys) do
+		if #wHunt[index] < 3 then
+			local at = string.find(lower, string.lower(key), 1, true)
+			if at then
+				local nl = string.char(10)
+				local cut = lower:sub(1, at):match(".*()" .. nl) or 0
+				local line = source:sub(cut + 1):match("^[^\r\n]*") or ""
+				wHunt[index][#wHunt[index] + 1] = full .. ": "
+					.. (line:gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 140)
+			end
+		end
+	end
+end
+local function saveWorld(node, tag)
+	if wSaved >= worldCap or wBytes >= worldBytesCap then
+		wSkipped = wSkipped + 1
+		return
+	end
+	local full = node:GetFullName()
+	local ok, source = pcall(decompile, node)
+	if ok and type(source) == "string" and #source > 20 then
+		if pcall(function() writefile(srcFolder .. "/" .. wName(tag, full) .. ".lua", source) end) then
+			wSaved = wSaved + 1
+			wBytes = wBytes + #source
+			wHuntScan(full, source)
+			return
+		end
+	elseif not ok then
+		-- bytecode-only modules: decompile fails, keep the bytes instead
+		local okB, bytes = pcall(getscriptbytecode, node)
+		if okB and type(bytes) == "string" and #bytes > 0 then
+			pcall(function() writefile(srcFolder .. "/" .. wName(tag, full) .. ".luac", bytes) end)
+		end
+	end
+	wSkipped = wSkipped + 1
+end
 local function saveTree(root, tag)
 	if not root or wSaved >= worldCap or wBytes >= worldBytesCap then return end
 	local okAll, nodes = pcall(function() return root:GetDescendants() end)
@@ -339,62 +386,10 @@ local function saveTree(root, tag)
 		if okClass and isScript then
 			local inActor = false
 			pcall(function() inActor = node:FindFirstAncestor("frontlines_client_actor") ~= nil end)
-			if not inActor then
-				if wSaved >= worldCap or wBytes >= worldBytesCap then
-					wSkipped = wSkipped + 1
-				else
-					local full = node:GetFullName()
-					local ok, source = pcall(decompile, node)
-					if ok and type(source) == "string" and #source > 20 then
-						local base = tag .. "_" .. full:gsub("[^%w]+", "_"):sub(-120)
-						local name, suffix = base, 1
-						while wUsed[name] do suffix = suffix + 1; name = base .. "_" .. suffix end
-						wUsed[name] = true
-						local okWrite = pcall(function() writefile(srcFolder .. "/" .. name .. ".lua", source) end)
-						if okWrite then
-							wSaved = wSaved + 1
-							wBytes = wBytes + #source
-							local lower = string.lower(source)
-							for index, key in ipairs(whuntKeys) do
-								if #wHunt[index] < 3 then
-									local at = string.find(lower, string.lower(key), 1, true)
-									if at then
-										local nl = string.char(10)
-										local cut = lower:sub(1, at):match(".*()" .. nl) or 0
-										local line = source:sub(cut + 1):match("^[^\r\n]*") or ""
-										wHunt[index][#wHunt[index] + 1] = full .. ": "
-											.. (line:gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 140)
-									end
-								end
-							end
-						end
-					else
-						wSkipped = wSkipped + 1
-						-- bytecode-only modules: decompile fails, keep the bytes instead
-						local okB, bytes = pcall(getscriptbytecode, node)
-						if okB and type(bytes) == "string" and #bytes > 0 then
-							local base = tag .. "_" .. full:gsub("[^%w]+", "_"):sub(-120)
-							local name, suffix = base, 1
-							while wUsed[name] do suffix = suffix + 1; name = base .. "_" .. suffix end
-							wUsed[name] = true
-							pcall(function() writefile(srcFolder .. "/" .. name .. ".luac", bytes) end)
-						end
-					end
-				end
-			end
+			if not inActor then saveWorld(node, tag) end
 		end
 	end
 end
-local worldRoots = {
-	{ game:GetService("ReplicatedStorage"), "rs" },
-	{ game:GetService("ReplicatedFirst"), "rf" },
-	{ game:GetService("StarterPlayer"), "sp" },
-	{ game:GetService("StarterGui"), "sg" },
-	{ lp.PlayerScripts, "ps" },
-	{ lp.PlayerGui, "pg" },
-	{ game:GetService("Lighting"), "li" },
-	{ lp:FindFirstChild("Backpack"), "bp" },
-}
 for _, entry in ipairs(worldRoots) do
 	pcall(saveTree, entry[1], entry[2])
 end
