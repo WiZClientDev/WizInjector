@@ -4,10 +4,11 @@
 	One menu for everything we built:
 	  Visuals  - ESP on the real soldier models, teams from the game's own table,
 	             2D box and snap line, and the name the game writes on its marker
-	  Aim      - camera aim that holds the view, silent aim when the executor can
-	             run code in the game's Actor, rapid fire, no spread, no recoil
-	  Movement - speed, high jump, bunnyhop, spin, freecam, fly (fly needs body
-	             control; fly, no spread and no recoil need the agent in the Actor)
+	  Aim      - mouse aim that turns the real aim (mousemoverel), camera aim as
+	             a fallback, silent aim when the executor can run code in the
+	             game's Actor, rapid fire, no spread, no recoil (agent only)
+	  Movement - real fly (velocity on the game's own soldier body), mouse spin,
+	             high jump, speed, bunnyhop, freecam
 	  Dump     - runs frontlines_dump.lua and the short feature probe
 
 	The interface is Voodoo 1.10.0 (this repo's voodoo/scripts/Voodoo.lua), and
@@ -146,6 +147,7 @@ local CFG = {
 	-- aim
 	aim = true,
 	silentAim = true,   -- rewrite the bullet at spawn instead of turning the view
+	aimMode = "Mouse",  -- Mouse: mousemoverel turns the real aim; Camera: writes the view only
 	noSpread = true,    -- agent only: zero the live spread table inside the Actor VM
 	noRecoil = true,    -- agent only: zero the live recoil table inside the Actor VM
 	aimAngle = 18,        -- degrees from the crosshair
@@ -161,7 +163,7 @@ local CFG = {
 
 	-- movement
 	fly = false,
-	flySpeed = 90,
+	flySpeed = 60,
 	freecam = false,
 	freecamSpeed = 60,
 	highJump = false,
@@ -171,6 +173,7 @@ local CFG = {
 	baseWalk = 16,
 	bhop = false,
 	spin = false,
+	spinSpeed = 720,    -- degrees per second for Spin (mouse turn)
 
 	-- dump
 	dumpPath = "frontlines/scripts/frontlines_dump.lua",
@@ -187,6 +190,14 @@ local Workspace = workspace
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then return end
 local Camera = Workspace.CurrentCamera
+-- The game can replace workspace.CurrentCamera (respawn, match change). The 2D
+-- box used the camera from load time, so a replaced camera drew the boxes off
+-- the bodies while the Highlight and the tag (3D objects) stayed right.
+local function getCamera()
+	local live = Workspace.CurrentCamera
+	if live then Camera = live end
+	return live or Camera
+end
 
 local function notify(title, content, kind)
 	pcall(function()
@@ -254,6 +265,41 @@ local function torsoOf(model)
 	local ok, found = pcall(function() return model:FindFirstChild("TPVBodyVanillaTorso") end)
 	if ok and found then return found end
 	return headOf(model)
+end
+
+-- Where the visible soldier is. The TPVBodyVanilla parts stay in a rest cluster
+-- on the root (root + 0.3 .. root + 7.2; the root cube reaches root - 1.5): the
+-- game poses the visible body with joint transforms, not with those CFrames.
+-- Measured on screen in two live matches: the body wraps the root, from root +
+-- 2.4 at the head top down to root - 3.5 at the boots, about 4.2 studs wide.
+-- Box, tag, distance and aim use these points, not the rest-pose parts.
+local BODY_TOP, BODY_BOTTOM, BODY_HALF = 2.4, -3.5, 2.1
+local BODY_HEAD, BODY_CHEST = 1.6, -0.4
+
+local function rootOf(model)
+	if not model then return nil end
+	local root = model.PrimaryPart
+	if not (root and root:IsA("BasePart")) then
+		local ok, found = pcall(function() return model:FindFirstChild("HumanoidRootPart") end)
+		root = ok and found or nil
+	end
+	if root and root:IsA("BasePart") then return root end
+	return nil
+end
+
+local function bodyPoint(model, height)
+	local root = rootOf(model)
+	if not root then return nil end
+	local up = root.CFrame.UpVector
+	if up.Y < 0.5 then up = Vector3.new(0, 1, 0) end
+	return { Position = root.Position + up * height, root = root }
+end
+
+local function bodyBox(model)
+	local root = rootOf(model)
+	if not root then return nil end
+	local base = root.Position
+	return base + Vector3.new(0, BODY_TOP, 0), base + Vector3.new(0, BODY_BOTTOM, 0)
 end
 
 --==========================================================================
@@ -402,7 +448,7 @@ local function closestEnemy(origin)
 		local isAlive = (alive == nil) or (alive[id] ~= false)
 		local isSpawned = (spawned == nil) or (spawned[id] ~= false)
 		if team ~= mine and isAlive and isSpawned and model and model.Parent then
-			local head = headOf(model)
+			local head = bodyPoint(model, BODY_HEAD) or headOf(model)
 			if head then
 				local delta = head.Position - origin
 				local distance = delta.Magnitude
@@ -692,11 +738,11 @@ local function entryOf(model)
 		local gui = Instance.new("BillboardGui")
 		gui.Name = "FL_HUB_TAG"
 		gui.Size = UDim2.fromOffset(170, 34)
-		gui.StudsOffset = Vector3.new(0, 1.6, 0)
+		gui.StudsOffset = Vector3.new(0, 3.8, 0)
 		gui.AlwaysOnTop = true
 		gui.MaxDistance = CFG.maxDistance
 		gui.Enabled = false
-		gui.Parent = entry.head or model
+		gui.Parent = rootOf(model) or entry.head or model
 
 		local name = Instance.new("TextLabel")
 		name.BackgroundTransparency = 1
@@ -813,30 +859,32 @@ local function hideDrawing(model)
 	setProp(slot.line, "Visible", false)
 end
 local function boxCorners(model)
-	local ok, cf, size = pcall(function() return model:GetBoundingBox() end)
-	if not ok or not cf or not size then return nil end
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	if not camera then return nil end
+	-- Box around the visible body, not the rest-pose parts (see BODY_TOP).
+	local top, bottom = bodyBox(model)
+	if not top then return nil end
+	-- Width along the camera's right vector: the body's own right vector is
+	-- edge-on when the body faces the camera, which gave a zero-width box.
+	local right = camera.CFrame.RightVector
+	right = Vector3.new(right.X, 0, right.Z)
+	if right.Magnitude < 0.01 then right = Vector3.new(1, 0, 0) else right = right.Unit end
 	local minX, minY, maxX, maxY, seen = math.huge, math.huge, -math.huge, -math.huge, false
-	for xi = 0, 1 do
-		for yi = 0, 1 do
-			for zi = 0, 1 do
-				local corner = (cf * CFrame.new((xi - 0.5) * size.X, (yi - 0.5) * size.Y, (zi - 0.5) * size.Z)).Position
-				local point = camera:WorldToViewportPoint(corner)
-				if point.Z > 0 then
-					seen = true
-					if point.X < minX then minX = point.X end
-					if point.Y < minY then minY = point.Y end
-					if point.X > maxX then maxX = point.X end
-					if point.Y > maxY then maxY = point.Y end
-				end
+	for _, side in ipairs({ -BODY_HALF, BODY_HALF }) do
+		for _, base in ipairs({ top, bottom }) do
+			local corner = base + right * side
+			local point = camera:WorldToViewportPoint(corner)
+			if point.Z > 0 then
+				seen = true
+				if point.X < minX then minX = point.X end
+				if point.Y < minY then minY = point.Y end
+				if point.X > maxX then maxX = point.X end
+				if point.Y > maxY then maxY = point.Y end
 			end
 		end
 	end
 	if not seen then return nil end
 	if maxX - minX < 2 or maxY - minY < 2 then return nil end
-	-- A body the camera sits inside projects its corners to opposite sides of
-	-- the screen; that box covers the whole view and helps nobody.
 	local vp = camera.ViewportSize
 	if vp and (maxX - minX > vp.X * 1.5 or maxY - minY > vp.Y * 1.5) then return nil end
 	return minX, minY, maxX, maxY
@@ -858,7 +906,7 @@ local function drawEntry(model, colour)
 	setProp(slot.box, "Color", colour)
 	setProp(slot.box, "Position", Vector2.new(x1, y1))
 	setProp(slot.box, "Size", Vector2.new(width, height))
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	local vp = camera and camera.ViewportSize
 	if CFG.snapline and vp then
 		setProp(slot.line, "Visible", true)
@@ -899,15 +947,19 @@ end
 -- character is a stub. All bodies at one spawn point make this a guess, and the
 -- report says so; it only feeds the signature split.
 local function localBody()
-	local char = LocalPlayer.Character
-	local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Humanoid"))
-	local point = root and root.Position or (Camera and Camera.CFrame.Position)
+	-- The game clones fpv_humanoid only onto our own body: that is exact.
+	for _, model in ipairs(scanBodies()) do
+		local ok, hum = pcall(function() return model:FindFirstChild("fpv_humanoid") end)
+		if ok and hum then return model end
+	end
+	local cam = getCamera()
+	local point = cam and cam.CFrame.Position
 	if not point then return nil end
 	local best, bestDistance = nil, 12
 	for _, model in ipairs(scanBodies()) do
-		local torso = torsoOf(model)
-		if torso then
-			local distance = (torso.Position - point).Magnitude
+		local at = rootOf(model) or torsoOf(model)
+		if at then
+			local distance = (at.Position - point).Magnitude
 			if distance < bestDistance then best, bestDistance = model, distance end
 		end
 	end
@@ -989,12 +1041,12 @@ local function updateESP()
 		if markerSignal and not mine then espState.split = "marker" end
 	end
 	espState.count, espState.enemies, espState.unknown = 0, 0, 0
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	local camPos = camera and camera.CFrame.Position or Vector3.zero
 	local seen = {}
 
 	for _, model in ipairs(list) do
-		local head = headOf(model)
+		local head = bodyPoint(model, BODY_HEAD) or headOf(model)
 		if head and model.Parent then
 			seen[model] = true
 			local entry = entryOf(model)
@@ -1055,7 +1107,7 @@ end
 --==========================================================================
 -- AIM
 --==========================================================================
-local aim = { target = nil, at = 0, previousType = nil, name = nil }
+local aim = { target = nil, at = 0, previousType = nil, name = nil, activeAt = nil }
 
 --==========================================================================
 -- SILENT AIM  (rewrite the bullet, not the view)
@@ -1130,14 +1182,19 @@ local function installSilent()
 end
 
 local function partOf(model)
-	local head = headOf(model)
-	if CFG.aimPart == "Torso" then return torsoOf(model) end
-	return head
+	-- Aim points on the visible body: chest at root - 0.4, head at root + 1.6.
+	if CFG.aimPart == "Torso" then
+		local chest = bodyPoint(model, BODY_CHEST)
+		if chest then return chest end
+	end
+	local head = bodyPoint(model, BODY_HEAD)
+	if head then return head end
+	return headOf(model) or torsoOf(model)
 end
 
 local function canSee(model, part)
 	if not CFG.aimWallCheck then return true end
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	if not camera or type(RaycastParams) ~= "table" then return true end
 	local ok, params = pcall(function() return RaycastParams.new() end)
 	if not ok or not params then return true end
@@ -1176,19 +1233,59 @@ local function acquire(camera)
 end
 
 local function releaseCamera()
-	if aim.previousType and Camera then
-		pcall(function() Camera.CameraType = aim.previousType end)
+	local camera = getCamera()
+	if aim.previousType and camera then
+		pcall(function() camera.CameraType = aim.previousType end)
 	end
 	aim.previousType = nil
 	aim.target = nil
 	aim.name = nil
 end
 
+-- Mouse aim. The gun fires along the real aim (sol_attitudes), which the mouse
+-- turns; a camera write moves the picture only. mousemoverel turns the real
+-- aim: measured in game at 0.2 degree per pixel at FOV 75 (hipfire) and 0.133
+-- at FOV 50 (ADS), so k = 0.2 * FieldOfView / 75. The sub-pixel rest carries
+-- to the next tick.
+local aimMouse = { rx = 0, ry = 0 }
+
+local function aimMouseTo(camera, part)
+	if type(mousemoverel) ~= "function" then return false end
+	local cp = camera.CFrame.Position
+	local look = camera.CFrame.LookVector
+	local dir = part.Position - cp
+	if dir.Magnitude < 0.5 then return true end
+	dir = dir.Unit
+	local curYaw = math.atan2(look.X, -look.Z)
+	local curPitch = math.asin(clamp(look.Y, -1, 1))
+	local wantYaw = math.atan2(dir.X, -dir.Z)
+	local wantPitch = math.asin(clamp(dir.Y, -1, 1))
+	local errYaw = math.deg((wantYaw - curYaw + math.pi) % (2 * math.pi) - math.pi)
+	local errPitch = math.deg(wantPitch - curPitch)
+	local k = 0.2 * (tonumber(camera.FieldOfView) or 75) / 75
+	if k < 0.02 then k = 0.02 end
+	local frac = clamp(tonumber(CFG.aimSmooth) or 0.35, 0.05, 1)
+	local stepYaw = clamp(errYaw * frac, -30, 30)
+	local stepPitch = clamp(errPitch * frac, -30, 30)
+	if math.abs(errYaw) < 0.35 then stepYaw = errYaw end
+	if math.abs(errPitch) < 0.35 then stepPitch = errPitch end
+	aimMouse.rx = aimMouse.rx + stepYaw / k
+	aimMouse.ry = aimMouse.ry - stepPitch / k
+	local ix = math.floor(aimMouse.rx + 0.5)
+	local iy = math.floor(aimMouse.ry + 0.5)
+	if ix == 0 and iy == 0 then return true end
+	aimMouse.rx = aimMouse.rx - ix
+	aimMouse.ry = aimMouse.ry - iy
+	pcall(mousemoverel, ix, iy)
+	return true
+end
+
 local function aimTick(dt)
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	if not camera then return end
 	if not CFG.aim then
 		if aim.previousType then releaseCamera() end
+		aim.activeAt = nil
 		return
 	end
 
@@ -1199,12 +1296,14 @@ local function aimTick(dt)
 	if okPressed then holding = pressed end
 	if not holding then
 		if aim.previousType then releaseCamera() end
+		aim.activeAt = nil
 		return
 	end
 
 	local target, model, angle = acquire(camera)
 	if not target then
 		if aim.previousType then releaseCamera() end
+		aim.activeAt = nil
 		return
 	end
 
@@ -1228,6 +1327,13 @@ local function aimTick(dt)
 	-- shares the game's environment.
 	if CFG.silentAim ~= false and (agentAiming() or installSilent()) then return end
 
+	-- Mouse mode (the default on Solara): turn the real aim with the mouse.
+	if CFG.aimMode ~= "Camera" and type(mousemoverel) == "function" then
+		aim.activeAt = now
+		aimMouseTo(camera, target)
+		return
+	end
+
 	local goal = CFrame.lookAt(camera.CFrame.Position, target.Position)
 	local alpha = clamp(CFG.aimSmooth, 0.02, 1)
 	if dt and dt > 0 then alpha = 1 - math.exp(-alpha * 12 * dt) end
@@ -1244,7 +1350,7 @@ end
 --==========================================================================
 -- MOVEMENT
 --==========================================================================
-local fly = { body = nil, root = nil }
+local fly = { body = nil, root = nil, hum = nil }
 
 local function character()
 	local char = LocalPlayer.Character
@@ -1254,44 +1360,48 @@ local function character()
 	return char, hum
 end
 
-local function stopFly()
-	if fly.body then pcall(function() fly.body:Destroy() end); fly.body = nil end
-	local _, hum = character()
-	if hum then
-		pcall(function() hum.PlatformStand = false end)
-		pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+-- The old Fly put a BodyVelocity on LocalPlayer.Character, which in this game
+-- is the 1x1x1 StarterCharacter stub: nothing moved. The body the game moves
+-- is a soldier_model in workspace with a HumanoidRootPart and a Humanoid named
+-- fpv_humanoid (that name is cloned only onto the local player's model). A
+-- velocity written on that root every frame moves it. Live test: rose 10 studs,
+-- stopped at the ceiling, held, moved sideways, landed with health 100.
+local function flyBody()
+	for _, model in ipairs(scanBodies()) do
+		if model:FindFirstChild("fpv_humanoid") then return model end
 	end
-	fly.root = nil
+	return localBody()
+end
+
+local function stopFly()
+	local hum = fly.hum
+	if hum and hum.Parent then pcall(function() hum.PlatformStand = false end) end
+	local root = fly.root
+	if root and root.Parent then pcall(function() root.AssemblyLinearVelocity = ZERO end) end
+	fly.body, fly.root, fly.hum = nil, nil, nil
 end
 
 local function startFly()
-	local char, hum = character()
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root or not hum then return false end
+	local body = flyBody()
+	local root = body and (body.PrimaryPart or body:FindFirstChild("HumanoidRootPart"))
+	if not root then return false end
 	stopFly()
-	pcall(function() hum.PlatformStand = true end)
-	local body = Instance.new("BodyVelocity")
-	body.Name = "FL_HUB_FLY"
-	body.MaxForce = Vector3.new(1e6, 1e6, 1e6)
-	body.Velocity = ZERO
-	body.Parent = root
 	fly.body, fly.root = body, root
+	fly.hum = body:FindFirstChildOfClass("Humanoid")
+	if fly.hum then pcall(function() fly.hum.PlatformStand = true end) end
 	return true
 end
 
 local function flyStep()
 	if not CFG.fly then return end
-	local char, hum = character()
-	if not char or not hum then
-		stopFly()
-		CFG.fly = false
-		notify("Fly", "Off: the character is gone", "Warning")
-		return
-	end
-	if not fly.body or fly.body.Parent == nil then
+	local camera = getCamera()
+	local body, root = fly.body, fly.root
+	if not body or not body.Parent or not root or not root.Parent then
 		if not startFly() then return end
+		body, root = fly.body, fly.root
 	end
-	local camera = Camera or Workspace.CurrentCamera
+	local hum = fly.hum
+	if hum and hum.Parent and not hum.PlatformStand then pcall(function() hum.PlatformStand = true end) end
 	local direction = ZERO
 	if camera then
 		local look = camera.CFrame.LookVector
@@ -1303,36 +1413,52 @@ local function flyStep()
 	end
 	if UIS:IsKeyDown(Enum.KeyCode.Space) then direction = direction + Vector3.new(0, 1, 0) end
 	if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then direction = direction - Vector3.new(0, 1, 0) end
-	if direction.Magnitude > 0 then direction = direction.Unit end
-	if fly.body then fly.body.Velocity = direction * CFG.flySpeed end
+	local speed = clamp(tonumber(CFG.flySpeed) or 60, 5, 300)
+	if direction.Magnitude > 0 then
+		pcall(function() root.AssemblyLinearVelocity = direction.Unit * speed end)
+	else
+		-- Idle: a small lift cancels the measured 1.1 studs/s hover sag.
+		pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 1.2, 0) end)
+	end
 end
 
-local spinAngle = 0
+local spin = { rx = 0 }
 
--- Freecam: the body is locked by this game (a CFrame write is reverted in the
--- same frame), but a camera write holds while it is applied every frame. This
--- is a view-only fly, and it says so in the menu.
-local freecam = { previous = nil }
+-- Freecam: the body stays where it is; the camera is held every frame from our
+-- own CFrame (a write only when a key is down let the game snap it back).
+-- Mouse look uses the same delta the game uses for the aim.
+local freecam = { previous = nil, cf = nil }
 local function stopFreecam()
-	if freecam.previous and Camera then
-		pcall(function() Camera.CameraType = freecam.previous end)
+	local camera = getCamera()
+	if freecam.previous and camera then
+		pcall(function() camera.CameraType = freecam.previous end)
 	end
 	freecam.previous = nil
+	freecam.cf = nil
 end
 local function freecamTick(dt)
 	if not CFG.freecam then
 		if freecam.previous then stopFreecam() end
 		return
 	end
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	if not camera then return end
 	if not freecam.previous then
 		freecam.previous = camera.CameraType
+		freecam.cf = camera.CFrame
 		pcall(function() camera.CameraType = Enum.CameraType.Scriptable end)
 	end
+	local cf = freecam.cf or camera.CFrame
+	local okDelta, delta = pcall(function() return UIS:GetMouseDelta() end)
+	local dx, dy = 0, 0
+	if okDelta and delta and type(delta) == "Vector3" then dx, dy = delta.X, delta.Y end
+	if dx ~= 0 or dy ~= 0 then
+		local k = 0.2 * (tonumber(camera.FieldOfView) or 75) / 75
+		cf = cf * CFrame.Angles(0, -math.rad(dx * k), 0) * CFrame.Angles(-math.rad(dy * k), 0, 0)
+	end
 	local direction = ZERO
-	local look = camera.CFrame.LookVector
-	local right = camera.CFrame.RightVector
+	local look = cf.LookVector
+	local right = cf.RightVector
 	if UIS:IsKeyDown(Enum.KeyCode.W) then direction = direction + look end
 	if UIS:IsKeyDown(Enum.KeyCode.S) then direction = direction - look end
 	if UIS:IsKeyDown(Enum.KeyCode.D) then direction = direction + right end
@@ -1340,8 +1466,10 @@ local function freecamTick(dt)
 	if UIS:IsKeyDown(Enum.KeyCode.Space) then direction = direction + Vector3.new(0, 1, 0) end
 	if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then direction = direction - Vector3.new(0, 1, 0) end
 	if direction.Magnitude > 0 then
-		camera.CFrame = camera.CFrame + direction.Unit * (tonumber(CFG.freecamSpeed) or 60) * (dt or (1 / 60))
+		cf = cf + direction.Unit * (tonumber(CFG.freecamSpeed) or 60) * (dt or (1 / 60))
 	end
+	freecam.cf = cf
+	camera.CFrame = cf
 end
 
 local function movementTick(dt)
@@ -1353,17 +1481,25 @@ local function movementTick(dt)
 		if hum and hum.WalkSpeed ~= CFG.speedValue then hum.WalkSpeed = CFG.speedValue end
 	end
 	if CFG.bhop then
-		local _, hum = character()
+		local body = flyBody()
+		local hum = body and body:FindFirstChildOfClass("Humanoid")
 		if hum and UIS:IsKeyDown(Enum.KeyCode.Space) and hum.FloorMaterial ~= Enum.Material.Air then
 			hum.Jump = true
 		end
 	end
 	if CFG.spin then
-		local char = character()
-		local root = char and char:FindFirstChild("HumanoidRootPart")
-		if root then
-			spinAngle = (spinAngle + 12 * step) % (math.pi * 2)
-			root.CFrame = CFrame.new(root.Position) * CFrame.Angles(0, spinAngle, 0)
+		-- Mouse spin: mousemoverel turns the real aim (0.2 deg/px at FOV 75),
+		-- so the view and the model yaw (sol_attitudes.y) spin for real. The old
+		-- root.CFrame write was overwritten by the game every step.
+		if not (aim.activeAt and os.clock() - aim.activeAt < 0.12) and type(mousemoverel) == "function" then
+			local camera = getCamera()
+			local k = 0.2 * ((camera and tonumber(camera.FieldOfView)) or 75) / 75
+			if k < 0.02 then k = 0.02 end
+			local speed = clamp(tonumber(CFG.spinSpeed) or 720, 60, 3000)
+			spin.rx = spin.rx + (speed * step) / k
+			local n = math.floor(spin.rx + 0.5)
+			spin.rx = spin.rx - n
+			if n ~= 0 then pcall(mousemoverel, n, 0) end
 		end
 	end
 end
@@ -1552,7 +1688,7 @@ local function rapidTick()
 	if not firing then return end
 	if clock < rapid.at then return end
 	rapid.at = clock + clamp(tonumber(CFG.rapidGap) or 50, 20, 200) / 1000
-	local camera = Camera or Workspace.CurrentCamera
+	local camera = getCamera()
 	local vp = camera and camera.ViewportSize
 	if not vp then return end
 	-- mouse1click takes no position in Solara. The game fires on the button
@@ -1625,7 +1761,7 @@ pcall(updateESP)
 -- missing method would stop the build halfway: the window would stay open with
 -- an empty page and no tabs, which is what happened before. Now a failed call
 -- is recorded, printed, and shown in About, and the rest of the menu builds.
-local BUILD = "voodo frontlines 1.1"
+local BUILD = "voodo frontlines 1.3"
 local buildNotes = {}
 
 local function noteBuild(text)
@@ -1738,9 +1874,17 @@ local AimSection = newSection(AimTab, "Aimbot")
 
 element(AimSection, "Toggle", {
 	Title = "Aimbot",
-	Desc = "Hold right mouse to aim at the closest body",
+	Desc = "Hold right mouse: turns your real aim to the closest body with mouse movement",
 	Default = CFG.aim,
 	Callback = function(state) CFG.aim = state end,
+})
+
+element(AimSection, "Dropdown", {
+	Title = "Aim mode",
+	Desc = "Mouse: turns the real aim, the gun follows. Camera: moves the view only",
+	Values = { "Mouse", "Camera" },
+	Default = CFG.aimMode,
+	Callback = function(value) CFG.aimMode = value end,
 })
 
 element(AimSection, "Slider", {
@@ -1983,7 +2127,7 @@ element(MoveSection, "Slider", {
 	end,
 })
 element(MoveSection, "Toggle", {
-	Title = "Fly", Desc = "WASD · this game resets the body, so use Freecam if it does not move", Default = CFG.fly,
+	Title = "Fly", Desc = "WASD, Space up, LeftCtrl down · moves your real soldier body", Default = CFG.fly,
 	Callback = function(state)
 		CFG.fly = state
 		if state then startFly() else stopFly() end
@@ -1995,7 +2139,7 @@ element(MoveSection, "Slider", {
 })
 element(MoveSection, "Toggle", {
 	Title = "Freecam",
-	Desc = "WASD, Space up, LeftControl down; this moves the view, not the body",
+	Desc = "WASD, Space up, LeftControl down, mouse look; moves the view, not the body",
 	Default = CFG.freecam,
 	Callback = function(state)
 		CFG.freecam = state
@@ -2011,8 +2155,14 @@ element(MoveSection, "Toggle", {
 	Callback = function(state) CFG.bhop = state end,
 })
 element(MoveSection, "Toggle", {
-	Title = "Spin", Default = CFG.spin,
+	Title = "Spin",
+	Desc = "Spins your real aim with mouse movement; the old body write was ignored by the game",
+	Default = CFG.spin,
 	Callback = function(state) CFG.spin = state end,
+})
+element(MoveSection, "Slider", {
+	Title = "Spin speed", Min = 120, Max = 2400, Default = CFG.spinSpeed, Step = 60, Suffix = "°/s",
+	Callback = function(value) CFG.spinSpeed = value end,
 })
 
 -- Dump ---------------------------------------------------------------------
@@ -2103,7 +2253,7 @@ element(AboutSection, "Paragraph", {
 })
 element(AboutSection, "Paragraph", {
 	Title = "What works in this game",
-	Content = "Clicks fire the gun: one click is one round, and a click every 50 ms kept firing in the 23:30 probe (magazine 30 to 19 over ten clicks). The game locks the body: a CFrame write, a WalkSpeed move and a velocity write were all reverted, so Fly needs an executor that can run in the Actor; use Freecam for the view. Camera aim holds while it writes every frame. The spread and recoil tables live in the Actor, so no spread and no recoil only work where the agent line says on.",
+	Content = "Clicks fire the gun: one click is one round, and a click every 50 ms kept firing in the 23:30 probe (magazine 30 to 19 over ten clicks). Fly moves your real soldier body: it writes a velocity on the game's own HumanoidRootPart every frame (the old Fly wrote to the stub Character, which is why it did nothing); live test: rose 10 studs, hovered, moved sideways and landed with health 100. Aimbot turns your real aim with mouse movement (0.2 degree per pixel at FOV 75, 0.133 in ADS) so the gun follows; Camera mode moves the view only. Spin spins the real aim the same way. ESP boxes, tags and aim use the visible body around the root (root - 3.5 to root + 2.4 studs): the 26 parts of a soldier model stay in a rest cluster about 4 studs higher, which is why older boxes floated above the body. The spread and recoil tables live in the Actor, so no spread and no recoil only work where the agent line says on.",
 })
 
 -- Open on our first page, never on an empty one.

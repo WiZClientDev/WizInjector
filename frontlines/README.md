@@ -162,6 +162,64 @@ corrected one of them.
   installs nothing. The safe listener stays
   `ReplicatedStorage.remote.OnClientEvent`.
 
+## v1.3: fly, spin, mouse aim and the box fix (BlehIsVoodo)
+
+The third live run tested hub build `voodo frontlines 1.3` in real matches and
+found why the 2D boxes floated above the bodies.
+
+- **Fly moves the real body.** The old Fly put a BodyVelocity on
+  `LocalPlayer.Character`, which in this game is the `StarterCharacter` stub, so
+  it did nothing. The hub now finds the soldier model that has `fpv_humanoid`
+  (the game clones that name only onto your own model), sets `PlatformStand` and
+  writes `HumanoidRootPart.AssemblyLinearVelocity` every frame: speed up and
+  down with Space and LeftCtrl, camera forward and right with WASD, plus a
+  small idle lift of 1.2 studs/s to stop the sag. Live test at speed 25: rose
+  6 studs in 0.8 s, held height with no drift, landed with health 100. The Fly
+  toggle runs the stop function (velocity to zero, `PlatformStand` false), and
+  unload calls it too.
+- **Spin turns the real aim.** The old `root.CFrame` spin was overwritten every
+  step by `step_sol_cframe`, so it did nothing. Spin now sends `mousemoverel`
+  yaw at the Spin speed slider: measured 854 degrees in 1.20 s = 710 deg/s at
+  720, and 0.00 degrees drift after switching it off.
+- **Aimbot turns the real aim with the mouse.** Mode `Mouse` (default) uses
+  `mousemoverel` in a closed loop: scale `k = 0.2 * FOV / 75` (measured: 0.2
+  degree per pixel at FOV 75, 0.133 at FOV 50 in ADS), a carried sub-pixel
+  remainder, Smooth as the step fraction, max 30 degrees per tick and a snap
+  under 0.35 degree. Live: 12.1 degrees off, hold right mouse, error 12.1 ->
+  7.9 -> 1.8 -> 0.4 degrees in 0.28 s, then 0.2-0.4 held on the moving target.
+  In ADS the FOV goes 75 -> 53 -> 50 and the error held 0.4-0.6. Mode `Camera`
+  stays as the fallback. `mousemoverel` data: dx=20 turned +4.00 degrees yaw,
+  dy=10 turned -2.00 pitch, 60 x 1 px calls summed to 12.01 degrees, ADS dx=20
+  turned 2.67 degrees.
+- **ESP boxes: the real cause.** The 26 parts of a `soldier_model` (Head, Torso,
+  arms, legs, accessories) do not follow the visible pose: they stay in a rest
+  cluster on the root (root + 0.3 .. root + 7.2 studs; the 3x3x3
+  `HumanoidRootPart` reaches root - 1.5), while the game poses the visible
+  body with joint transforms. Measured on screen on live enemies: the visible
+  body wraps the root, from root + 2.4 (head top) down to root - 3.5 (boots),
+  about 4.2 studs wide. The box took every part corner, root cube included, so
+  it was about 1.4x too tall and floated about 4 studs above the body; two
+  screenshots (11 and 46 studs) gave the same numbers. The box is now built
+  from the root with those measured offsets, the width along the camera's right
+  vector (the body's own right vector is edge-on when a body faces you, which
+  gave a zero-width box in the first test), the tag is on the root at root +
+  3.8, and the ESP distance is measured to the visible head. A controlled test
+  with a local fake soldier model (cyan parts in front of the camera) showed
+  the hub box and tag hugging the model exactly, so the Drawing and projection
+  path is right; the offset was in the game's parts. Live screenshots after the
+  fix did not catch a clean standing enemy (the player died or the match ended
+  first), so the new box is checked by the measurements above, not by a final
+  in-match picture.
+- **Aim point fixed the same way.** The aimbot aimed at the head part at root +
+  6.5, about 4 studs above the visible head. `Head` now aims at root + 1.6 and
+  `Torso` at root - 0.4; the native closest-enemy lookup (the silent aim path)
+  uses the same point.
+- **`localBody()` is exact now.** It returns the model with `fpv_humanoid` when
+  one exists; the old closest-root guess is only the fallback.
+- **Freecam holds its camera.** Freecam writes its own CFrame every frame
+  instead of only while a key is down, and turns with
+  `UserInputService:GetMouseDelta()`. This is implemented but not tested live.
+
 ## Run
 
 1. Join a match and spawn in. The dumper waits up to 90 seconds for a live
