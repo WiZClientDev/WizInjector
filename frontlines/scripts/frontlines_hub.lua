@@ -7,7 +7,7 @@
 	  Aim      - camera aim that holds the view, silent aim when the executor can
 	             run code in the game's Actor, rapid fire, no spread, no recoil
 	  Movement - speed, high jump, bunnyhop, spin, freecam, fly (fly needs body
-	             control; no spread and no recoil also write the gun config)
+	             control; fly, no spread and no recoil need the agent in the Actor)
 	  Dump     - runs frontlines_dump.lua and the short feature probe
 
 	The interface is Voodoo 1.10.0 (this repo's voodoo/scripts/Voodoo.lua), and
@@ -146,8 +146,8 @@ local CFG = {
 	-- aim
 	aim = true,
 	silentAim = true,   -- rewrite the bullet at spawn instead of turning the view
-	noSpread = true,    -- zero the gun config spread nodes; the agent also writes its table
-	noRecoil = true,    -- zero the gun config recoil nodes; the agent also writes its table
+	noSpread = true,    -- agent only: zero the live spread table inside the Actor VM
+	noRecoil = true,    -- agent only: zero the live recoil table inside the Actor VM
 	aimAngle = 18,        -- degrees from the crosshair
 	aimSmooth = 0.35,
 	aimPart = "Head",
@@ -604,59 +604,33 @@ local function applyGunKnobs()
 	end)
 end
 
--- The Actor keeps its live tables in its own VM, but the values those tables
--- are built from sit in ReplicatedStorage as ordinary Value objects. The 00:24
--- dump found 18 guns, 49 spread values and 165 recoil values, and a write test
--- on the live game changed hipfire_spread (0.125 to 0) and a recoil vector
--- (0.95 to 0) with no error; the value stayed at 0 through a 4 s hold. A 5 s
--- pass re-applies them, which only guards against a match start that rebuilds
--- the tree. SoldierMovement.jump.max_height is read on every jump, so the high
--- jump takes effect at once. Every value is restored.
-local cfgWatch = { saved = {}, jump = nil }
+-- Only the jump block of FrontlinesConfigurations is read live by the client:
+-- fpv_sol_movement_core reads SoldierMovement.jump.max_height.Value on every
+-- jump, so High jump takes effect at once. The gun numbers under ArsenalData
+-- are copied once into the Actor's own _G.arsenal_data when
+-- framework_shared.packages.arsenal_data loads at join, and a shot uses those
+-- copies (zeroing 40 spread values live changed nothing), so No spread and No
+-- recoil stay agent-only. Every value this writes is restored.
+local cfgWatch = { inst = nil, value = nil }
 local function configApply()
 	local cfg = game:GetService("ReplicatedStorage"):FindFirstChild("FrontlinesConfigurations")
 	if not cfg then return end
-	local arsenal = cfg:FindFirstChild("ArsenalData")
-	local wantSpread, wantRecoil = CFG.noSpread == true, CFG.noRecoil == true
-	if arsenal then
-		for _, node in ipairs(arsenal:GetDescendants()) do
-			local holder = node.Parent and node.Parent.Name or ""
-			if holder == "spread_parameters" and node:IsA("NumberValue") then
-				if wantSpread then
-					if cfgWatch.saved[node] == nil then cfgWatch.saved[node] = node.Value end
-					if node.Value ~= 0 then pcall(function() node.Value = 0 end) end
-				elseif cfgWatch.saved[node] ~= nil then
-					pcall(function() node.Value = cfgWatch.saved[node] end)
-					cfgWatch.saved[node] = nil
-				end
-			elseif holder == "recoil_params" and node:IsA("Vector3Value") then
-				if wantRecoil then
-					if cfgWatch.saved[node] == nil then cfgWatch.saved[node] = node.Value end
-					if node.Value ~= ZERO then pcall(function() node.Value = ZERO end) end
-				elseif cfgWatch.saved[node] ~= nil then
-					pcall(function() node.Value = cfgWatch.saved[node] end)
-					cfgWatch.saved[node] = nil
-				end
-			end
-		end
-	end
 	local jump = cfg:FindFirstChild("SoldierMovement")
 	jump = jump and jump:FindFirstChild("jump")
 	local height = jump and jump:FindFirstChild("max_height")
 	if height and height:IsA("NumberValue") then
 		if CFG.highJump then
-			if cfgWatch.jump == nil then cfgWatch.jump = height.Value end
+			if cfgWatch.inst ~= height then
+				cfgWatch.inst, cfgWatch.value = height, height.Value
+			end
 			local want = clamp(tonumber(CFG.jumpHeight) or 120, 20, 1000)
 			if height.Value ~= want then pcall(function() height.Value = want end) end
-		elseif cfgWatch.jump ~= nil then
-			pcall(function() height.Value = cfgWatch.jump end)
-			cfgWatch.jump = nil
+		elseif cfgWatch.inst then
+			if cfgWatch.inst.Parent then
+				pcall(function() cfgWatch.inst.Value = cfgWatch.value end)
+			end
+			cfgWatch.inst, cfgWatch.value = nil, nil
 		end
-	end
-	-- A match start can destroy and rebuild these nodes; drop the dead keys so
-	-- the saved table does not hold Instances for the rest of the session.
-	for inst in pairs(cfgWatch.saved) do
-		if inst.Parent == nil then cfgWatch.saved[inst] = nil end
 	end
 end
 local cfgAt = 0
@@ -706,6 +680,7 @@ local function entryOf(model)
 		h.FillTransparency = 0.7
 		h.OutlineColor = CFG.enemyColor
 		h.OutlineTransparency = 0
+		h.Enabled = false
 		pcall(function() h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop end)
 		h.Adornee = model
 		h.Parent = model
@@ -720,6 +695,7 @@ local function entryOf(model)
 		gui.StudsOffset = Vector3.new(0, 1.6, 0)
 		gui.AlwaysOnTop = true
 		gui.MaxDistance = CFG.maxDistance
+		gui.Enabled = false
 		gui.Parent = entry.head or model
 
 		local name = Instance.new("TextLabel")
@@ -1048,18 +1024,20 @@ local function updateESP()
 			if CFG.markerNames and entry.marker and entry.markerName then
 				label = entry.markerName
 			end
-			if distance <= CFG.maxDistance then
-				if not (friendly and CFG.teamCheck) then
-					paintEntry(entry, colour, label, distance)
-					drawEntry(model, colour)
-					espState.count = espState.count + 1
-					if side == "enemy" then espState.enemies = espState.enemies + 1
-					elseif side == nil then espState.unknown = espState.unknown + 1 end
-				end
-			else
+			-- Your own body is never a target. A body skipped here (yourself, a
+			-- teammate under Team check, or too far) must also lose the highlight
+			-- and the tag, not keep the hidden defaults from entryOf.
+			local skip = model == localModel or (friendly and CFG.teamCheck) or distance > CFG.maxDistance
+			if skip then
 				if entry.highlight then entry.highlight.Enabled = false end
 				if entry.tag then entry.tag.gui.Enabled = false end
 				hideDrawing(model)
+			else
+				paintEntry(entry, colour, label, distance)
+				drawEntry(model, colour)
+				espState.count = espState.count + 1
+				if side == "enemy" then espState.enemies = espState.enemies + 1
+				elseif side == nil then espState.unknown = espState.unknown + 1 end
 			end
 		end
 	end
@@ -1814,23 +1792,21 @@ element(AimSection, "Toggle", {
 
 element(AimSection, "Toggle", {
 	Title = "No spread",
-	Desc = "Zero the gun config spread values and the live table when the agent runs",
+	Desc = "Zero the live spread table; needs the agent inside the game's Actor (About)",
 	Default = CFG.noSpread,
 	Callback = function(state)
 		CFG.noSpread = state
 		applyGunKnobs()
-		pcall(configApply)
 	end,
 })
 
 element(AimSection, "Toggle", {
 	Title = "No recoil",
-	Desc = "Zero the gun config recoil values and the live table when the agent runs",
+	Desc = "Zero the live recoil table; needs the agent inside the game's Actor (About)",
 	Default = CFG.noRecoil,
 	Callback = function(state)
 		CFG.noRecoil = state
 		applyGunKnobs()
-		pcall(configApply)
 	end,
 })
 

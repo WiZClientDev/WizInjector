@@ -71,36 +71,94 @@ real game:
   Actor's VM: `debug.getupvalue` is absent and `getscriptclosure` returns a
   `loadstring` copy, so an executor without `run_on_actor` cannot write them.
   That is the proof behind the Fly, No spread and No recoil labels.
-- **The gun settings are ordinary Value objects, and they are writable.**
+- **The gun settings are ordinary Value objects, and they are writable, but
+  writing them does not reach the gun (see v1.2).**
   `ReplicatedStorage.FrontlinesConfigurations.ArsenalData` holds 18 guns with
   spread, recoil and rpm values; a live write test changed `hipfire_spread` to
   0 and a recoil vector to `0,0,0` with no error, and the value stayed at 0
-  through a 4 s hold. A 5 s pass re-applies the knobs in case a match start
-  rebuilds the tree. `SoldierMovement.jump.max_height`
-  is read on every jump, so **High jump** works at once: the live test moved it
-  4 to 200 and back. Spread and recoil are copied into the equipment descriptor
-  when a gun is equipped, so **No spread** and **No recoil** land on the next
-  equip or match start, not on the shot in flight.
+  through a 4 s hold. `SoldierMovement.jump.max_height` is read on every jump,
+  so **High jump** works at once: the live test moved it 4 to 200 and back.
 - **The library had one bug.** `TweenInfo.new` received a bad easing value and
   the window build stopped after an empty frame: five windows, zero tabs. Now
   `Util.TweenRaw` checks both enum slots and falls back, and the hub reads
   `scripts/Voodoo.lua` first when the executor has a local copy.
 
-`scripts/frontlines_features.lua` is the short probe behind those numbers.
+`scripts/frontlines_features.lua` is the probe behind those numbers.
 `Feature probe` in the menu runs it and writes
-`frontlines/features_<timestamp>.txt`; run it again after a game update. Its
-last section decompiles **every** client Actor script (281 scripts, 2.0 MB) and
-saves each under a unique name in `frontlines/src_<timestamp>/`, then searches
-that whole tree for remotes, `SetNetworkOwner`, movement writes, `WalkSpeed`
-and camera writes, and counts the writable gun config values. The report prints
-the fire-rate, spread, recoil and movement lines next to the search results.
+`frontlines/features_<timestamp>.txt`; run it again after a game update. Since
+v1.3 it saves **every** client script under a unique name in
+`frontlines/src_<timestamp>/`: the 281 Actor scripts (2.06 MB) and every other
+client script (`rs_*`, `sp_*`, `ps_*`; 249 files, 1.29 MB in the 01:55 run, 530
+files on disk). It searches both trees for remotes, `SetNetworkOwner`, movement
+writes, `WalkSpeed`, camera writes, `FrontlinesConfigurations` and
+`arsenal_data`, writes the full config values to
+`frontlines/config_<timestamp>.txt` (2169 nodes), and reports which hook tools
+the executor has and whether the game metatable is read-only (read only: the
+probe never hooks or writes anything).
 
 The ESP follows what the dumps proved: `Player.Character` is a 1x1x1 stub, so
 the boxes go on the `soldier_model` bodies. Three team sources, strongest
 first: the agent's real team number, the game's own billboard marker
 (`friendly_marker` / `enemy_gui`, `Marker teams`), then appearance. While a
 marker exists, an unmarked body that is not your own is drawn `ENEMY`. With no
-signal at all a body stays `PLAYER`. Delete unloads the script.
+signal at all a body stays `PLAYER`. Your own body is never drawn, and a
+teammate hidden by Team check loses the highlight and the tag. Delete unloads
+the script.
+
+## v1.2: the live match run (BlehIsVoodo)
+
+The second live run in the game (the first account was banned before it could
+join; this one is `BlehIsVoodo`) tested the v1.1 claims in a real match and
+corrected one of them.
+
+- **Config No spread and No recoil are a dud, and they are dropped.** The live
+  dump of `ReplicatedStorage.framework_shared.packages.arsenal_data` shows the
+  client copies `FrontlinesConfigurations.ArsenalData` into its own
+  `_G.arsenal_data` tables **once, at module load**: the module reads the Value
+  objects (`local ArsenalData = game.ReplicatedStorage.FrontlinesConfigurations.ArsenalData`)
+  and stores plain Lua tables. A gun is compiled from `_G.arsenal_data` by
+  `_G.compile_arsenal_subgraph_data` on `S_SPAWN_EQUIPMENT`, and a shot reads
+  `spread_parameters.hipfire_spread` and `recoil_params` from that compiled
+  descriptor. Nothing reads the config Values again: `_set_arsenal_data_by_path`
+  only copies a server-sent value into both. Zeroing all 40 spread nodes live
+  (and restoring 49) changed nothing in the fired groups. The hub no longer
+  writes the gun config, so **No spread** and **No recoil** are agent-only again
+  (`run_on_actor`); their menu text says so.
+- **High jump stays.** `fpv_sol_movement_core` reads
+  `SoldierMovement.jump.max_height.Value` on every jump, so the config knob
+  (4 to 120) still reaches the game.
+- **Clicks fire live.** `mouse1click()` after DEPLOY took the magazine 30 to 29,
+  one round per click. The first-person tracer is a `MeshPart` named `tracer` in
+  `workspace`, cloned from
+  `ReplicatedStorage.frontlines_assets.arsenal.universal.meshes.tracer`.
+- **The real mouse turns the real aim.** Ten `mousemoverel(30,0)` calls turned
+  the view 44.8 degrees and eight `mousemoverel(40,0)` turned yaw 255 degrees;
+  `mousemoverel(0, +/-40)` did not move pitch. A camera write shows the view but
+  the gun fires along the mouse, so real mouse moves are the aim path that
+  reaches the gun.
+- **Two ESP bugs found live and fixed.** The first in-match check showed the hub
+  drawing your own body as `PLAYER` (tag `4 studs | PLAYER`, highlight on) and
+  leaving a team-checked teammate with the default red highlight and an empty
+  tag. The ESP now skips your own body, creates the highlight and tag hidden,
+  and hides both and the drawing for every skipped body. Re-checked live: your
+  own body stays `highlight=false`, tag disabled, and an unmarked body is drawn
+  `PLAYER` with the unknown colour and its distance (`57 studs`). The next two
+  checks had no friendly marker, so the teammate hide was not seen again; it is
+  the same skip branch.
+- **More dumps, same script.** `scripts/frontlines_features.lua` v1.3 (the
+  `Feature probe` button) saves every other client script too: 249 files
+  (`rs_*`, `sp_*`, `ps_*`, `pg_*`, `li_*`), 1.29 MB, next to the 281 Actor
+  scripts, 530 files in `frontlines/src_<stamp>/`. It writes the full
+  `FrontlinesConfigurations` values (2169 nodes) to
+  `frontlines/config_<stamp>.txt` and a read-only hook report.
+- **Hooks stay off.** Solara has `getrawmetatable`, `setreadonly`, `isreadonly`,
+  `getnamecallmethod` and `newcclosure`, but no `hookfunction`,
+  `hookmetamethod` or `getconnections`. The game metatable is read-only with
+  function `__namecall`, `__index` and `__newindex`. Writing `__namecall` or
+  `__index` through `getrawmetatable` is the hook that came with the Error Code
+  267 kick in the old dumper, so the probe only reads the metatable and the hub
+  installs nothing. The safe listener stays
+  `ReplicatedStorage.remote.OnClientEvent`.
 
 ## Run
 
@@ -824,7 +882,8 @@ changes: the ESP falls back to appearance and the aim to the camera.
 
 The 13:03 aim log showed the old failure: `mousemoverel` never turned the view
 (asked 1501 degrees, got -69), the camera write moved the picture only, and 13
-clicks gave 0 kills. The shot is not fired along the camera. The client spawns
+clicks gave 0 kills. (v1.2: spaced `mousemoverel` calls do turn the view, 10 x
+30 turned 44.8 degrees, so the 13:03 loop lost its moves in the timing.) The shot is not fired along the camera. The client spawns
 the bullet itself, and the agent replaces the velocity at that spawn. The speed
 is kept and only the direction changes, and the camera is left alone, so the
 picture no longer spins.

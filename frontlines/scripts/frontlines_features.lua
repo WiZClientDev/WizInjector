@@ -11,7 +11,12 @@
 	  MOVE      W-key walk, a CFrame write, a WalkSpeed write
 	  CAMERA    a forced look, held by a render step, and its error
 	  CODE      every client Actor script decompiled and saved (about 70 s),
-	            the whole tree searched, and the writable config counted
+	            the whole tree searched, and the writable config counted;
+	            then every other client script (ReplicatedStorage packages,
+	            PlayerScripts, GUIs, Lighting) is saved with w_ names
+	  CONFIG    the values of FrontlinesConfigurations saved to a text file
+	  HOOKS     which hook tools this executor has and the game metatable
+	            state (read only: nothing is hooked or written)
 
 	It does not deploy, does not hook a metamethod and restores every value it
 	changes. It writes frontlines/features_<stamp>.txt and prints the same text.
@@ -19,7 +24,7 @@
 	CAMERA with what is available.
 ]]--
 
-local BUILD = "frontlines features v1.2"
+local BUILD = "frontlines features v1.3"
 local out = {}
 local function add(fmt, ...)
 	local ok, line = pcall(string.format, fmt, ...)
@@ -60,7 +65,8 @@ end
 local names = {}
 for _, name in ipairs({ "mouse1click", "mouse1press", "mouse1release", "keypress", "keyrelease",
 	"writefile", "readfile", "getscriptbytecode", "getscriptclosure", "getreg", "decompile", "disassemble",
-	"run_on_actor", "run_on_thread", "getgc", "getupvalues", "hookfunction", "getconnections" }) do
+	"run_on_actor", "run_on_thread", "getgc", "getupvalues", "hookfunction", "getconnections",
+	"getrawmetatable", "setreadonly", "isreadonly", "hookmetamethod", "getnamecallmethod", "newcclosure" }) do
 	local value = rawget(getfenv(1), name) or rawget(_G, name)
 	names[#names + 1] = name .. "=" .. cls(value)
 end
@@ -307,6 +313,102 @@ for index, entry in ipairs(hunt) do
 	add("  SEARCH %s hits=%d", entry.key, #found[index])
 	for _, line in ipairs(found[index]) do add("    %s", line) end
 end
+
+-- ---------------------------------------------------------------- world
+-- The Actor holds the combat code, but not all of the client code: the shared
+-- packages live in ReplicatedStorage (framework_shared.packages.arsenal_data
+-- is the module that copies the gun config into the Actor's own tables). Save
+-- every other client script too, with w_ names, and search the same words.
+add("")
+add("CODE world scripts (ReplicatedStorage, PlayerScripts, GUIs, Lighting)")
+local worldCap, worldBytesCap = 500, 8 * 1024 * 1024
+local wSaved, wBytes, wSkipped = 0, 0, 0
+local whuntKeys = { "set_arsenal_data_by_path", "compile_arsenal_subgraph_data", "FrontlinesConfigurations",
+	"spread_parameters", "recoil_params", "hipfire_spread", "SetNetworkOwner", "FireServer(", "hookmetamethod" }
+local wHunt = {}
+for index = 1, #whuntKeys do wHunt[index] = {} end
+local wUsed = {}
+local function saveTree(root, tag)
+	if not root or wSaved >= worldCap or wBytes >= worldBytesCap then return end
+	local okAll, nodes = pcall(function() return root:GetDescendants() end)
+	if not okAll or type(nodes) ~= "table" then return end
+	for _, node in ipairs(nodes) do
+		local okClass, isScript = pcall(function()
+			return node:IsA("ModuleScript") or node:IsA("LocalScript") or node:IsA("Script")
+		end)
+		if okClass and isScript then
+			local inActor = false
+			pcall(function() inActor = node:FindFirstAncestor("frontlines_client_actor") ~= nil end)
+			if not inActor then
+				if wSaved >= worldCap or wBytes >= worldBytesCap then
+					wSkipped = wSkipped + 1
+				else
+					local full = node:GetFullName()
+					local ok, source = pcall(decompile, node)
+					if ok and type(source) == "string" and #source > 20 then
+						local base = tag .. "_" .. full:gsub("[^%w]+", "_"):sub(-120)
+						local name, suffix = base, 1
+						while wUsed[name] do suffix = suffix + 1; name = base .. "_" .. suffix end
+						wUsed[name] = true
+						local okWrite = pcall(function() writefile(srcFolder .. "/" .. name .. ".lua", source) end)
+						if okWrite then
+							wSaved = wSaved + 1
+							wBytes = wBytes + #source
+							local lower = string.lower(source)
+							for index, key in ipairs(whuntKeys) do
+								if #wHunt[index] < 3 then
+									local at = string.find(lower, string.lower(key), 1, true)
+									if at then
+										local nl = string.char(10)
+										local cut = lower:sub(1, at):match(".*()" .. nl) or 0
+										local line = source:sub(cut + 1):match("^[^\r\n]*") or ""
+										wHunt[index][#wHunt[index] + 1] = full .. ": "
+											.. (line:gsub("^%s+", ""):gsub("%s+$", "")):sub(1, 140)
+									end
+								end
+							end
+						end
+					else
+						wSkipped = wSkipped + 1
+						-- bytecode-only modules: decompile fails, keep the bytes instead
+						local okB, bytes = pcall(getscriptbytecode, node)
+						if okB and type(bytes) == "string" and #bytes > 0 then
+							local base = tag .. "_" .. full:gsub("[^%w]+", "_"):sub(-120)
+							local name, suffix = base, 1
+							while wUsed[name] do suffix = suffix + 1; name = base .. "_" .. suffix end
+							wUsed[name] = true
+							pcall(function() writefile(srcFolder .. "/" .. name .. ".luac", bytes) end)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+local worldRoots = {
+	{ game:GetService("ReplicatedStorage"), "rs" },
+	{ game:GetService("ReplicatedFirst"), "rf" },
+	{ game:GetService("StarterPlayer"), "sp" },
+	{ game:GetService("StarterGui"), "sg" },
+	{ lp.PlayerScripts, "ps" },
+	{ lp.PlayerGui, "pg" },
+	{ game:GetService("Lighting"), "li" },
+	{ lp:FindFirstChild("Backpack"), "bp" },
+}
+for _, entry in ipairs(worldRoots) do
+	pcall(saveTree, entry[1], entry[2])
+end
+local wOnDisk = -1
+if type(listfiles) == "function" then
+	local okList, files = pcall(listfiles, srcFolder)
+	if okList and type(files) == "table" then wOnDisk = #files end
+end
+add("  world saved=%d bytes=%d skipped=%d ondisk=%d", wSaved, wBytes, wSkipped, wOnDisk)
+for index, key in ipairs(whuntKeys) do
+	add("  WHUNT %s hits=%d", key, #wHunt[index])
+	for _, line in ipairs(wHunt[index]) do add("    %s", line) end
+end
+
 local cfgRoot = game:GetService("ReplicatedStorage"):FindFirstChild("FrontlinesConfigurations")
 local arsenalCfg = cfgRoot and cfgRoot:FindFirstChild("ArsenalData")
 local guns, spreadN, recoilN, rpmN = 0, 0, 0, 0
@@ -330,6 +432,22 @@ jumpCfg = jumpCfg and jumpCfg:FindFirstChild("jump")
 local maxHeight = jumpCfg and jumpCfg:FindFirstChild("max_height")
 add("  CONFIG guns=%d spread=%d recoil=%d rpm=%d jump_max_height=%s", guns, spreadN, recoilN, rpmN,
 	tostring(maxHeight and maxHeight.Value))
+if cfgRoot then
+	local lines, count = {}, 0
+	for _, node in ipairs(cfgRoot:GetDescendants()) do
+		if node:IsA("ValueBase") then
+			local ok, value = pcall(function() return node.Value end)
+			if ok then
+				count = count + 1
+				lines[#lines + 1] = node:GetFullName():gsub("^ReplicatedStorage%.FrontlinesConfigurations%.?", "") .. " = " .. tostring(value)
+			end
+		end
+	end
+	table.sort(lines)
+	table.insert(lines, 1, "count=" .. count)
+	pcall(function() writefile("frontlines/config_" .. stamp .. ".txt", table.concat(lines, "\n")) end)
+	add("  CONFIG VALUES %d nodes -> frontlines/config_%s.txt", count, stamp)
+end
 add("  FACTS fire rate: globals.fpv_sol_equipment.curr_equipment.fire_params.rpm")
 add("  FACTS spread: globals.fpv_sol_spread.spread, read at bullet spawn")
 add("  FACTS recoil: globals.fpv_sol_recoil.attitude_delta, added to sol_attitudes")
@@ -344,6 +462,22 @@ local function reach(name)
 end
 local debugUpvalue = "no"
 if type(debug) == "table" and type(debug.getupvalue) == "function" then debugUpvalue = "yes" end
+add("  HOOKS tools: getrawmetatable=%s setreadonly=%s isreadonly=%s hookmetamethod=%s hookfunction=%s getnamecallmethod=%s newcclosure=%s getconnections=%s", reach("getrawmetatable"), reach("setreadonly"), reach("isreadonly"), reach("hookmetamethod"), reach("hookfunction"), reach("getnamecallmethod"), reach("newcclosure"), reach("getconnections"))
+if type(getrawmetatable) == "function" then
+	local okMt, mt = pcall(getrawmetatable, game)
+	if okMt and type(mt) == "table" then
+		local ro = "?"
+		if type(isreadonly) == "function" then
+			local okRo, value = pcall(isreadonly, mt)
+			if okRo then ro = tostring(value) end
+		end
+		add("  HOOKS game metatable: readonly=%s __namecall=%s __index=%s __newindex=%s", ro, type(rawget(mt, "__namecall")), type(rawget(mt, "__index")), type(rawget(mt, "__newindex")))
+	else
+		add("  HOOKS getrawmetatable(game) failed: %s", tostring(mt))
+	end
+else
+	add("  HOOKS no getrawmetatable on this executor")
+end
 add("  REACH run_on_actor=%s getsenv=%s getgc=%s debug.getupvalue=%s", reach("run_on_actor"),
 	reach("getsenv"), reach("getgc"), debugUpvalue)
 
