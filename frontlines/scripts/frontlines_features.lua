@@ -314,6 +314,7 @@ for index, entry in ipairs(hunt) do
 	add("  SEARCH %s hits=%d", entry.key, #found[index])
 	for _, line in ipairs(found[index]) do add("    %s", line) end
 end
+flush("features_" .. stamp .. ".txt")
 
 -- ---------------------------------------------------------------- world
 -- The Actor holds the combat code, but not all of the client code: the shared
@@ -390,19 +391,33 @@ local function saveTree(root, tag)
 		end
 	end
 end
-for _, entry in ipairs(worldRoots) do
-	pcall(saveTree, entry[1], entry[2])
-end
-local wOnDisk = -1
-if type(listfiles) == "function" then
-	local okList, files = pcall(listfiles, srcFolder)
-	if okList and type(files) == "table" then wOnDisk = #files end
-end
-add("  world saved=%d bytes=%d skipped=%d ondisk=%d", wSaved, wBytes, wSkipped, wOnDisk)
-for index, key in ipairs(whuntKeys) do
-	add("  WHUNT %s hits=%d", key, #wHunt[index])
-	for _, line in ipairs(wHunt[index]) do add("    %s", line) end
-end
+local worldRoots = {
+	{ game:GetService("ReplicatedStorage"), "rs" },
+	{ game:GetService("ReplicatedFirst"), "rf" },
+	{ game:GetService("StarterPlayer"), "sp" },
+	{ game:GetService("StarterGui"), "sg" },
+	{ lp.PlayerScripts, "ps" },
+	{ lp.PlayerGui, "pg" },
+	{ game:GetService("Lighting"), "li" },
+	{ lp:FindFirstChild("Backpack"), "bp" },
+}
+local okWorld, errWorld = pcall(function()
+	for _, entry in ipairs(worldRoots) do
+		pcall(saveTree, entry[1], entry[2])
+	end
+	local wOnDisk = -1
+	if type(listfiles) == "function" then
+		local okList, files = pcall(listfiles, srcFolder)
+		if okList and type(files) == "table" then wOnDisk = #files end
+	end
+	add("  world saved=%d bytes=%d skipped=%d ondisk=%d", wSaved, wBytes, wSkipped, wOnDisk)
+	for index, key in ipairs(whuntKeys) do
+		add("  WHUNT %s hits=%d", key, #wHunt[index])
+		for _, line in ipairs(wHunt[index]) do add("    %s", line) end
+	end
+end)
+if not okWorld then add("  WORLD FAILED: %s", tostring(errWorld)) end
+flush("features_" .. stamp .. ".txt")
 
 local cfgRoot = game:GetService("ReplicatedStorage"):FindFirstChild("FrontlinesConfigurations")
 local arsenalCfg = cfgRoot and cfgRoot:FindFirstChild("ArsenalData")
