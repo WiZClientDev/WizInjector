@@ -292,7 +292,8 @@ local function bodyPoint(model, height)
 	if not root then return nil end
 	local up = root.CFrame.UpVector
 	if up.Y < 0.5 then up = Vector3.new(0, 1, 0) end
-	return { Position = root.Position + up * height, root = root }
+	-- Parent points at the root: callers test a target with .Parent like a Part.
+	return { Position = root.Position + up * height, Parent = root }
 end
 
 local function bodyBox(model)
@@ -433,6 +434,14 @@ local function isVector(value)
 	return kind == "Vector3"
 end
 
+-- The visible head is at root + 1.6 studs; the TPV head part sits at root +
+-- 6.5 in the rest cluster, so aim from the root when the body has one.
+local function aimPointOf(model)
+	local root = model.PrimaryPart or model:FindFirstChild("HumanoidRootPart")
+	if root then return { Position = root.Position + Vector3.new(0, 1.6, 0) } end
+	return headOf(model)
+end
+
 local function closestEnemy(origin)
 	local teams = globals.sol_teams or globals.cli_teams
 	local models = globals.soldier_models
@@ -448,7 +457,7 @@ local function closestEnemy(origin)
 		local isAlive = (alive == nil) or (alive[id] ~= false)
 		local isSpawned = (spawned == nil) or (spawned[id] ~= false)
 		if team ~= mine and isAlive and isSpawned and model and model.Parent then
-			local head = bodyPoint(model, BODY_HEAD) or headOf(model)
+			local head = aimPointOf(model)
 			if head then
 				local delta = head.Position - origin
 				local distance = delta.Magnitude

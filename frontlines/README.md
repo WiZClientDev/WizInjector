@@ -48,8 +48,9 @@ real game:
   50 ms click loop. The game reloads by itself when the magazine is empty.
 - **The body is locked.** A CFrame write (+8 studs), a per-frame velocity write
   and `Humanoid:Move` were all reverted in the same frame. WalkSpeed stays where
-  it is set. **Fly** therefore needs an executor with `run_on_actor`; **Freecam**
-  gives the view without the body.
+  it is set. The v1.3 run showed that the real body is the `soldier_model` with
+  `fpv_humanoid` and that a velocity write on its root every frame does move it
+  (see v1.3). **Freecam** gives the view without the body.
 - **The camera holds when it is written every frame.** A forced look stayed at
   0 degrees of error while a render step wrote it, so **Aimbot** moves the view.
   Silent aim and the spread/recoil tables live in the Actor and only work where
@@ -187,7 +188,7 @@ found why the 2D boxes floated above the bodies.
   remainder, Smooth as the step fraction, max 30 degrees per tick and a snap
   under 0.35 degree. Live: 12.1 degrees off, hold right mouse, error 12.1 ->
   7.9 -> 1.8 -> 0.4 degrees in 0.28 s, then 0.2-0.4 held on the moving target.
-  In ADS the FOV goes 75 -> 53 -> 50 and the error held 0.4-0.6. Mode `Camera`
+  In ADS the FOV goes 75 -> 53 -> 50 and the error held 0.39-0.66. Mode `Camera`
   stays as the fallback. `mousemoverel` data: dx=20 turned +4.00 degrees yaw,
   dy=10 turned -2.00 pitch, 60 x 1 px calls summed to 12.01 degrees, ADS dx=20
   turned 2.67 degrees.
@@ -199,7 +200,8 @@ found why the 2D boxes floated above the bodies.
   body wraps the root, from root + 2.4 (head top) down to root - 3.5 (boots),
   about 4.2 studs wide. The box took every part corner, root cube included, so
   it was about 1.4x too tall and floated about 4 studs above the body; two
-  screenshots (11 and 46 studs) gave the same numbers. The box is now built
+  in-match screenshots gave the same body-to-box ratio (1.4) and the same
+  offset from the root. The box is now built
   from the root with those measured offsets, the width along the camera's right
   vector (the body's own right vector is edge-on when a body faces you, which
   gave a zero-width box in the first test), the tag is on the root at root +
@@ -212,7 +214,7 @@ found why the 2D boxes floated above the bodies.
   in-match picture.
 - **Aim point fixed the same way.** The aimbot aimed at the head part at root +
   6.5, about 4 studs above the visible head. `Head` now aims at root + 1.6 and
-  `Torso` at root - 0.4; the native closest-enemy lookup (the silent aim path)
+  `Torso` at root - 0.4; the agent's closest-enemy lookup (the silent aim path)
   uses the same point.
 - **`localBody()` is exact now.** It returns the model with `fpv_humanoid` when
   one exists; the old closest-root guess is only the fallback.
